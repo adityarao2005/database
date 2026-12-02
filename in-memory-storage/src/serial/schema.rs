@@ -48,7 +48,7 @@ impl SchemaWrite<SerialStorageManager> for SerialTransaction {
         &mut self,
         id: <SerialStorageManager as StorageManager>::TableId,
     ) -> Result<(), StorageError> {
-        todo!()
+        Ok(self.proxy.delete_table(id))
     }
 
     async fn create_index(

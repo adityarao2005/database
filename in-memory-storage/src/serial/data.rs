@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use engine::helpers::{DataType, Value};
-use local_engine::storage::{StorageManager, schema::constraints::ConstraintKind};
+use local_engine::storage::{StorageError, StorageManager, schema::constraints::ConstraintKind};
 
 use crate::serial::SerialStorageManager;
 
@@ -83,9 +83,14 @@ pub mod shim {
 
     use engine::helpers::Value;
     use futures::lock::OwnedMutexGuard;
+    use local_engine::storage::StorageError;
 
-    use crate::serial::data::{ColumnId, ConstraintId, RowId, SerialColumn, SerialSchema, TableId};
+    use crate::serial::data::{
+        ColumnId, Constraint, ConstraintId, RowId, SerialColumn, SerialConstraint, SerialSchema,
+        TableId,
+    };
 
+    #[derive(Clone, Debug, PartialEq)]
     pub enum TableData {
         Tombstone,
         Data {
@@ -123,7 +128,121 @@ pub mod shim {
             }
         }
 
+        fn ensure_shim_data<'a>(
+            shim: &'a mut HashMap<TableId, TableData>,
+            schema: &SerialSchema,
+            table_id: TableId,
+        ) -> Option<&'a mut TableData> {
+            if !shim.contains_key(&table_id) {
+                if !schema.tables.contains_key(&table_id) {
+                    return None;
+                }
+                shim.insert(
+                    table_id,
+                    TableData::Data {
+                        upsert_rows: HashMap::new(),
+                        deleted_rows: Vec::new(),
+                        deleted_columns: Vec::new(),
+                        upsert_columns: HashMap::new(),
+                        deleted_constraints: Vec::new(),
+                        upsert_constraints: HashMap::new(),
+                    },
+                );
+            }
+
+            match shim.get_mut(&table_id) {
+                Some(TableData::Tombstone) | None => None,
+                Some(data @ TableData::Data { .. }) => Some(data),
+            }
+        }
+
+        fn row_exists(
+            schema: &SerialSchema,
+            table_id: TableId,
+            row_id: RowId,
+            upsert_rows: &HashMap<RowId, Vec<Value>>,
+            deleted_rows: &[RowId],
+        ) -> bool {
+            if deleted_rows.contains(&row_id) {
+                return false;
+            }
+            upsert_rows.contains_key(&row_id)
+                || schema
+                    .tables
+                    .get(&table_id)
+                    .is_some_and(|table| table.rows.contains_key(&row_id))
+        }
+
         // any select stuff would be done through the shim first then falls through the schema if not found in the shim
+
+        /// Inserts a new row into the shim, generating the next `RowId`.
+        pub fn insert_row(&mut self, table_id: TableId, values: Vec<Value>) -> Option<RowId> {
+            let TableData::Data {
+                upsert_rows,
+                deleted_rows,
+                ..
+            } = Self::ensure_shim_data(&mut self.shim, &self.schema, table_id)?
+            else {
+                return None;
+            };
+
+            let last_schema_id = self
+                .schema
+                .tables
+                .get(&table_id)
+                .and_then(|table| table.rows.keys().copied().max())
+                .unwrap_or(0);
+            let last_upsert_id = upsert_rows.keys().copied().max().unwrap_or(0);
+            let last_deleted_id = deleted_rows.iter().copied().max().unwrap_or(0);
+            let next_row_id = last_schema_id.max(last_upsert_id).max(last_deleted_id) + 1;
+
+            upsert_rows.insert(next_row_id, values);
+            Some(next_row_id)
+        }
+
+        /// Updates an existing row in the shim's upserts.
+        pub fn update_row(
+            &mut self,
+            table_id: TableId,
+            row_id: RowId,
+            values: Vec<Value>,
+        ) -> Option<()> {
+            let TableData::Data {
+                upsert_rows,
+                deleted_rows,
+                ..
+            } = Self::ensure_shim_data(&mut self.shim, &self.schema, table_id)?
+            else {
+                return None;
+            };
+
+            if !Self::row_exists(&self.schema, table_id, row_id, upsert_rows, deleted_rows) {
+                return None;
+            }
+
+            upsert_rows.insert(row_id, values);
+            Some(())
+        }
+
+        /// Marks a row as deleted by recording a row tombstone in the shim.
+        pub fn delete_row(&mut self, table_id: TableId, row_id: RowId) -> Option<()> {
+            let TableData::Data {
+                upsert_rows,
+                deleted_rows,
+                ..
+            } = Self::ensure_shim_data(&mut self.shim, &self.schema, table_id)?
+            else {
+                return None;
+            };
+
+            if !Self::row_exists(&self.schema, table_id, row_id, upsert_rows, deleted_rows) {
+                return None;
+            }
+
+            upsert_rows.remove(&row_id);
+            deleted_rows.push(row_id);
+            Some(())
+        }
 
         /// Deletes a table from the schema.
         pub fn delete_table(&mut self, table_id: TableId) {
@@ -234,6 +353,140 @@ pub mod shim {
                 }
             }
         }
+
+        pub fn get_table_constraints(&self, table_id: TableId) -> Option<Vec<SerialConstraint>> {
+            match self.shim.get(&table_id) {
+                None => {
+                    let table = self.schema.tables.get(&table_id)?;
+                    Some(table.constraints.values().cloned().collect())
+                }
+                Some(TableData::Tombstone) => None,
+                Some(TableData::Data {
+                    deleted_constraints,
+                    upsert_constraints,
+                    ..
+                }) => {
+                    let deleted: HashSet<ConstraintId> =
+                        deleted_constraints.iter().copied().collect();
+                    let mut constraints = Vec::new();
+                    let mut seen = HashSet::new();
+
+                    if let Some(table) = self.schema.tables.get(&table_id) {
+                        for (id, existing) in &table.constraints {
+                            seen.insert(*id);
+                            if deleted.contains(id) {
+                                continue;
+                            }
+                            if let Some(updated) = upsert_constraints.get(id) {
+                                constraints.push(SerialConstraint {
+                                    id: *id,
+                                    constraint: updated.clone(),
+                                });
+                            } else {
+                                constraints.push(existing.clone());
+                            }
+                        }
+                    }
+
+                    for (id, constraint) in upsert_constraints {
+                        if !seen.contains(id) && !deleted.contains(id) {
+                            constraints.push(SerialConstraint {
+                                id: *id,
+                                constraint: constraint.clone(),
+                            });
+                        }
+                    }
+
+                    Some(constraints)
+                }
+            }
+        }
+
+        /// Walks all effective rows (schema + shim) for `table_id` and verifies
+        /// `NOT NULL` columns, `PRIMARY KEY`, and `UNIQUE` constraints.
+        pub fn check_table_constraints(&self, table_id: TableId) -> Result<(), StorageError> {
+            if matches!(self.shim.get(&table_id), Some(TableData::Tombstone)) {
+                return Ok(());
+            }
+
+            let cols = self
+                .get_table_columns(table_id)
+                .ok_or_else(|| StorageError::NotFound(format!("table {table_id}")))?;
+            let rows: Vec<RowData> = self
+                .get_table_data(table_id)
+                .ok_or_else(|| StorageError::NotFound(format!("table {table_id}")))?
+                .collect();
+            let constraints = self
+                .get_table_constraints(table_id)
+                .ok_or_else(|| StorageError::NotFound(format!("table {table_id}")))?;
+
+            let col_index: HashMap<ColumnId, usize> =
+                cols.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+
+            // Check NOT NULL columns across all rows.
+            for row in &rows {
+                if row.tuple.len() != cols.len() {
+                    return Err(StorageError::ConstraintViolation(format!(
+                        "row {} has {} values, expected {}",
+                        row.row_id,
+                        row.tuple.len(),
+                        cols.len()
+                    )));
+                }
+                for (idx, col) in cols.iter().enumerate() {
+                    if col.not_null && matches!(row.tuple[idx], Value::Null) {
+                        return Err(StorageError::ConstraintViolation(format!(
+                            "column '{}' cannot be null",
+                            col.name
+                        )));
+                    }
+                }
+            }
+
+            // Check PRIMARY KEY and UNIQUE constraints across all rows.
+            for SerialConstraint { constraint, .. } in &constraints {
+                let (key_cols, allow_nulls) = match constraint {
+                    Constraint::PrimaryKey { columns } => (columns, false),
+                    Constraint::Unique { columns } => (columns, true),
+                };
+
+                let indices: Vec<usize> = key_cols
+                    .iter()
+                    .map(|col_id| {
+                        col_index.get(col_id).copied().ok_or_else(|| {
+                            StorageError::InvalidInput(format!(
+                                "unknown column id {col_id} in constraint"
+                            ))
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+
+                let mut seen_keys: Vec<Vec<&Value>> = Vec::new();
+                for row in &rows {
+                    let key: Vec<&Value> = indices.iter().map(|&idx| &row.tuple[idx]).collect();
+                    let has_null = key.iter().any(|v| matches!(v, Value::Null));
+
+                    if has_null {
+                        if !allow_nulls {
+                            return Err(StorageError::ConstraintViolation(
+                                "primary key column cannot be null".to_string(),
+                            ));
+                        }
+                        continue;
+                    }
+
+                    if seen_keys.iter().any(|existing| existing == &key) {
+                        let kind = if allow_nulls { "unique" } else { "primary key" };
+                        return Err(StorageError::ConstraintViolation(format!(
+                            "duplicate {kind} value"
+                        )));
+                    }
+                    seen_keys.push(key);
+                }
+            }
+
+            Ok(())
+        }
     }
 }
 
@@ -243,9 +496,10 @@ mod tests {
 
     use engine::helpers::{DataType, Value};
     use futures::{executor::block_on, lock::Mutex};
+    use local_engine::storage::StorageError;
 
     use super::{
-        SerialColumn, SerialSchema, SerialTable,
+        Constraint, SerialColumn, SerialConstraint, SerialSchema, SerialTable,
         shim::{RowData, SchemaProxy, TableData},
     };
 
@@ -455,5 +709,191 @@ mod tests {
         assert!(!cols[1].not_null);
         assert_eq!(cols[2].id, 4);
         assert_eq!(cols[2].name, "score");
+    }
+
+    #[test]
+    fn test_insert_row_generates_incrementing_ids() {
+        let mut schema = SerialSchema::new();
+        schema.tables.insert(1, sample_table(1));
+        let mut proxy = proxy_with_schema(schema);
+
+        let id1 = proxy
+            .insert_row(1, vec![Value::Int(4), Value::String("dave".into()), Value::Boolean(true)])
+            .unwrap();
+        let id2 = proxy
+            .insert_row(1, vec![Value::Int(5), Value::String("eve".into()), Value::Boolean(false)])
+            .unwrap();
+
+        assert_eq!(id1, 4);
+        assert_eq!(id2, 5);
+        assert!(proxy.insert_row(99, vec![]).is_none());
+
+        proxy.delete_table(1);
+        assert!(proxy.insert_row(1, vec![]).is_none());
+    }
+
+    #[test]
+    fn test_update_row_updates_schema_and_shim_rows() {
+        let mut schema = SerialSchema::new();
+        schema.tables.insert(1, sample_table(1));
+        let mut proxy = proxy_with_schema(schema);
+
+        // Update an existing schema row
+        assert!(
+            proxy
+                .update_row(1, 2, vec![Value::Int(2), Value::String("bob_v2".into()), Value::Boolean(true)])
+                .is_some()
+        );
+        // Insert then update a shim row
+        let new_id = proxy
+            .insert_row(1, vec![Value::Int(4), Value::String("dave".into()), Value::Boolean(false)])
+            .unwrap();
+        assert!(
+            proxy
+                .update_row(1, new_id, vec![Value::Int(4), Value::String("dave_v2".into()), Value::Boolean(true)])
+                .is_some()
+        );
+        // Updating missing row or missing table fails
+        assert!(proxy.update_row(1, 999, vec![]).is_none());
+        assert!(proxy.update_row(99, 1, vec![]).is_none());
+
+        let mut rows: Vec<RowData> = proxy.get_table_data(1).unwrap().collect();
+        rows.sort_by_key(|r| r.row_id);
+        assert_eq!(
+            rows.iter().find(|r| r.row_id == 2).unwrap().tuple,
+            vec![Value::Int(2), Value::String("bob_v2".into()), Value::Boolean(true)]
+        );
+        assert_eq!(
+            rows.iter().find(|r| r.row_id == new_id).unwrap().tuple,
+            vec![Value::Int(4), Value::String("dave_v2".into()), Value::Boolean(true)]
+        );
+    }
+
+    #[test]
+    fn test_delete_row_adds_tombstone_and_blocks_reuse() {
+        let mut schema = SerialSchema::new();
+        schema.tables.insert(1, sample_table(1));
+        let mut proxy = proxy_with_schema(schema);
+
+        let inserted_id = proxy
+            .insert_row(1, vec![Value::Int(4), Value::String("dave".into()), Value::Boolean(true)])
+            .unwrap();
+        assert_eq!(inserted_id, 4);
+
+        // Delete both a schema row and the newly inserted shim row
+        assert!(proxy.delete_row(1, 2).is_some());
+        assert!(proxy.delete_row(1, inserted_id).is_some());
+        // Deleting again or updating a deleted row returns None
+        assert!(proxy.delete_row(1, 2).is_none());
+        assert!(proxy.update_row(1, 2, vec![]).is_none());
+        assert!(proxy.delete_row(1, 999).is_none());
+
+        // Next insert does not reuse deleted row id 4
+        let next_id = proxy
+            .insert_row(1, vec![Value::Int(5), Value::String("eve".into()), Value::Boolean(false)])
+            .unwrap();
+        assert_eq!(next_id, 5);
+
+        let mut rows: Vec<RowData> = proxy.get_table_data(1).unwrap().collect();
+        rows.sort_by_key(|r| r.row_id);
+        let ids: Vec<u64> = rows.iter().map(|r| r.row_id).collect();
+        assert_eq!(ids, vec![1, 3, 5]);
+    }
+
+    fn constrained_table() -> SerialTable {
+        let mut table = sample_table(1);
+        table.constraints.insert(
+            1,
+            SerialConstraint {
+                id: 1,
+                constraint: Constraint::PrimaryKey { columns: vec![1] },
+            },
+        );
+        table.constraints.insert(
+            2,
+            SerialConstraint {
+                id: 2,
+                constraint: Constraint::Unique { columns: vec![2] },
+            },
+        );
+        table
+    }
+
+    #[test]
+    fn test_check_table_constraints_valid_and_multiple_nulls_in_unique() {
+        let mut schema = SerialSchema::new();
+        schema.tables.insert(1, constrained_table());
+        let mut proxy = proxy_with_schema(schema);
+
+        proxy.insert_row(1, vec![Value::Int(4), Value::Null, Value::Boolean(false)]);
+        proxy.insert_row(1, vec![Value::Int(5), Value::Null, Value::Boolean(true)]);
+
+        assert!(proxy.check_table_constraints(1).is_ok());
+        assert!(matches!(
+            proxy.check_table_constraints(99),
+            Err(StorageError::NotFound(_))
+        ));
+
+        proxy.delete_table(1);
+        assert!(proxy.check_table_constraints(1).is_ok());
+    }
+
+    #[test]
+    fn test_check_table_constraints_rejects_not_null_violation() {
+        let mut schema = SerialSchema::new();
+        schema.tables.insert(1, constrained_table());
+        let mut proxy = proxy_with_schema(schema);
+
+        // Column 3 ("active") is not_null: true
+        proxy.insert_row(1, vec![Value::Int(4), Value::String("dave".into()), Value::Null]);
+
+        assert!(matches!(
+            proxy.check_table_constraints(1),
+            Err(StorageError::ConstraintViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_check_table_constraints_rejects_primary_key_null_and_duplicate() {
+        let mut schema = SerialSchema::new();
+        let mut table = constrained_table();
+        table.columns[0].not_null = false; // isolate PK null check from column not_null
+        schema.tables.insert(1, table);
+
+        let mut proxy = proxy_with_schema(schema);
+        proxy.insert_row(1, vec![Value::Null, Value::String("dave".into()), Value::Boolean(true)]);
+        assert!(matches!(
+            proxy.check_table_constraints(1),
+            Err(StorageError::ConstraintViolation(_))
+        ));
+
+        // Replace with duplicate PK matching existing schema row (id = 1)
+        proxy.update_row(
+            1,
+            4,
+            vec![Value::Int(1), Value::String("dave".into()), Value::Boolean(true)],
+        );
+        assert!(matches!(
+            proxy.check_table_constraints(1),
+            Err(StorageError::ConstraintViolation(_))
+        ));
+    }
+
+    #[test]
+    fn test_check_table_constraints_unique_respects_shim_deletes() {
+        let mut schema = SerialSchema::new();
+        schema.tables.insert(1, constrained_table());
+        let mut proxy = proxy_with_schema(schema);
+
+        // Duplicate "bob" from schema row 2
+        proxy.insert_row(1, vec![Value::Int(4), Value::String("bob".into()), Value::Boolean(true)]);
+        assert!(matches!(
+            proxy.check_table_constraints(1),
+            Err(StorageError::ConstraintViolation(_))
+        ));
+
+        // Deleting row 2 in the shim resolves the unique violation
+        proxy.delete_row(1, 2).unwrap();
+        assert!(proxy.check_table_constraints(1).is_ok());
     }
 }

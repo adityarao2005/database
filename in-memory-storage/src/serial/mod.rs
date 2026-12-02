@@ -5,7 +5,7 @@ use engine::helpers::errors::TransactionError;
 use futures::lock::{Mutex, OwnedMutexGuard};
 use local_engine::storage::{StorageManager, Transaction};
 
-use crate::serial::data::SerialSchema;
+use crate::serial::data::{SerialSchema, shim::SchemaProxy};
 
 pub struct SerialStorageManager {
     mutex: Arc<Mutex<SerialSchema>>,
@@ -32,12 +32,12 @@ impl StorageManager for SerialStorageManager {
 
     async fn begin_transaction(&self) -> Result<Self::Tx, TransactionError> {
         let guard = self.mutex.clone().lock_owned().await;
-        Ok(SerialTransaction { guard })
+        Ok(SerialTransaction { proxy: SchemaProxy::new(guard) })
     }
 }
 
 pub struct SerialTransaction {
-    pub(super) guard: OwnedMutexGuard<SerialSchema>,
+    pub(super) proxy: SchemaProxy,
 }
 
 // TODO implement this
@@ -49,7 +49,8 @@ impl Transaction<SerialStorageManager> for SerialTransaction {
     }
 
     fn rollback(self) -> Result<(), TransactionError> {
-        todo!()
+        // do nothing, the owned mutex guard will be dropped and the changes will not be persisted
+        Ok(())
     }
 }
 

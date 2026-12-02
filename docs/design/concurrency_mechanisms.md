@@ -34,6 +34,18 @@ Single writer transactions work based on the following:
 - Writers who edit unrelated data entries will have to wait for each other to complete.
 - Consider scenerio with 2 transactions T1 and T2. T1 reads, T2 reads, T1 writes, then must commit, then T2 writes. The operation written by T2 whether its an update or delete or insert will be based on the value that T1 wrote not what T2 read. Depending on the behavior required by the application, maybe someone would want to have it abort instead since this is a dirty write.
 
+## strict 2PL
+
+1. create transaction
+2. for all reads attempt to acquire read/shared lock for the object (and for all parents) (after read unlock)
+3. for all writes attempt to acquire write/exclusive lock for the object (and for all parents) (after commit/rollback unlock)
+4. on rollback discard
+5. on commit, perform the following:
+    1. check constraints, if not pass then abort and require user to rollback changes
+    2. if all good then merge
+
+locks would be on rows, on "predicate"s, on the column, on the constraints, on the table, and on the schema
+
 ## OCC over MVCC
 
 OCC over MVCC is implemented as follows:

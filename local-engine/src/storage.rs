@@ -337,8 +337,8 @@ pub mod rows {
     };
     use async_trait::async_trait;
     use engine::helpers::Value;
-    use futures_channel::mpsc;
-    use std::{ops::Bound, sync::Arc};
+    use futures_core::stream::Stream;
+    use std::{ops::Bound, pin::Pin, sync::Arc};
 
     pub struct Row<SM: StorageManager> {
         pub columns: Arc<[ColumnDefinition<SM>]>,
@@ -346,7 +346,8 @@ pub mod rows {
         pub row_id: SM::RowId,
     }
 
-    pub type RowStream<SM: StorageManager> = mpsc::Receiver<Result<Row<SM>, StorageError>>;
+    pub type RowStream<SM: StorageManager> =
+        Pin<Box<dyn Stream<Item = Result<Row<SM>, StorageError>> + Send>>;
 
     /// Physical access restriction, not a SQL predicate. NULL keys/bounds are
     /// unsupported for now; the engine uses a scan for SQL NULL predicates.

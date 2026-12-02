@@ -167,13 +167,17 @@ impl RowRead<MockStorage> for MockTx {
 #[async_trait]
 #[allow(unused_variables)]
 impl RowWrite<MockStorage> for MockTx {
-    async fn delete(&mut self, table_id: (), row_id: ()) -> Result<(), StorageError> {
+    async fn delete(&mut self, table_id: (), row_ids: &[()]) -> Result<(), StorageError> {
         unreachable!("not used by transaction lifecycle tests")
     }
-    async fn insert(&mut self, table_id: (), values: &[Value]) -> Result<(), StorageError> {
+    async fn insert(&mut self, table_id: (), values: &[&[Value]]) -> Result<Vec<()>, StorageError> {
         unreachable!("not used by transaction lifecycle tests")
     }
-    async fn update(&mut self, table_id: (), row_id: (), values: &[Value]) -> Result<(), StorageError> {
+    async fn update(
+        &mut self,
+        table_id: (),
+        updates: &[((), &[Value])],
+    ) -> Result<(), StorageError> {
         unreachable!("not used by transaction lifecycle tests")
     }
 }

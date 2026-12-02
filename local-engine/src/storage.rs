@@ -446,7 +446,7 @@ pub mod rows {
         async fn delete(
             &mut self,
             table_id: SM::TableId,
-            row_id: SM::RowId,
+            row_ids: &[SM::RowId],
         ) -> Result<(), StorageError>
         where
             Self: Sized;
@@ -454,16 +454,15 @@ pub mod rows {
         async fn insert(
             &mut self,
             table_id: SM::TableId,
-            values: &[Value],
-        ) -> Result<SM::RowId, StorageError>
+            values: &[&[Value]],
+        ) -> Result<Vec<SM::RowId>, StorageError>
         where
             Self: Sized;
 
         async fn update(
             &mut self,
             table_id: SM::TableId,
-            row_id: SM::RowId,
-            values: &[Value],
+            updates: &[(SM::RowId, &[Value])],
         ) -> Result<(), StorageError>
         where
             Self: Sized;

@@ -2,14 +2,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use engine::helpers::Value;
-use futures::{stream};
+use futures::stream;
 use local_engine::storage::{
-    StorageError, StorageManager, rows::{IndexSearch, Row, RowRead, RowStream, RowWrite}, schema::{ColumnDefinition, ColumnSpec},
+    StorageError, StorageManager,
+    rows::{IndexSearch, Row, RowRead, RowStream, RowWrite},
+    schema::{ColumnDefinition, ColumnSpec},
 };
 
-use crate::serial::{SerialStorageManager, SerialTransaction};
-
-// TODO implement this
+use crate::serial::{
+    SerialStorageManager, SerialTransaction,
+    data::{RowId, TableDelta},
+};
 
 #[async_trait]
 impl RowRead<SerialStorageManager> for SerialTransaction {
@@ -18,12 +21,12 @@ impl RowRead<SerialStorageManager> for SerialTransaction {
         id: <SerialStorageManager as StorageManager>::TableId,
     ) -> Result<RowStream<SerialStorageManager>, StorageError> {
         let cols = self
-            .proxy
+            .head
             .get_table_columns(id)
             .ok_or_else(|| StorageError::NotFound(format!("table {id}")))?;
 
-        let row = self
-            .proxy
+        let rows = self
+            .head
             .get_table_data(id)
             .ok_or_else(|| StorageError::NotFound(format!("table {id}")))?;
 
@@ -33,14 +36,14 @@ impl RowRead<SerialStorageManager> for SerialTransaction {
                 id: col.id,
                 spec: ColumnSpec {
                     name: col.name,
-                    data_type: col.data_type.clone(),
+                    data_type: col.data_type,
                     is_nullable: !col.not_null,
                 },
             })
             .collect::<Vec<_>>()
             .into();
 
-        Ok(Box::pin(stream::iter(row.map(move |val| {
+        Ok(Box::pin(stream::iter(rows.map(move |val| {
             Ok(Row::<SerialStorageManager> {
                 columns: col_arc.clone(),
                 values: val.tuple,
@@ -51,37 +54,12 @@ impl RowRead<SerialStorageManager> for SerialTransaction {
 
     async fn lookup(
         &self,
-        id: <SerialStorageManager as StorageManager>::IndexId,
-        search: IndexSearch,
+        _id: <SerialStorageManager as StorageManager>::IndexId,
+        _search: IndexSearch,
     ) -> Result<RowStream<SerialStorageManager>, StorageError> {
-        todo!("No indexes yet")
-    }
-}
-
-impl SerialTransaction {
-    fn mutate_and_check<T>(
-        &mut self,
-        table_id: <SerialStorageManager as StorageManager>::TableId,
-        mutate: impl FnOnce(&mut crate::serial::data::shim::SchemaProxy) -> Option<T>,
-        not_found_msg: impl FnOnce() -> String,
-    ) -> Result<T, StorageError> {
-        let prev_shim = self.proxy.shim.get(&table_id).cloned();
-        let result =
-            mutate(&mut self.proxy).ok_or_else(|| StorageError::NotFound(not_found_msg()))?;
-
-        if let Err(err) = self.proxy.check_table_constraints(table_id) {
-            match prev_shim {
-                Some(prev) => {
-                    self.proxy.shim.insert(table_id, prev);
-                }
-                None => {
-                    self.proxy.shim.remove(&table_id);
-                }
-            }
-            return Err(err);
-        }
-
-        Ok(result)
+        Err(StorageError::UnsupportedOperation(
+            "indexes are not supported yet".to_string(),
+        ))
     }
 }
 
@@ -90,251 +68,254 @@ impl RowWrite<SerialStorageManager> for SerialTransaction {
     async fn delete(
         &mut self,
         table_id: <SerialStorageManager as StorageManager>::TableId,
-        row_id: <SerialStorageManager as StorageManager>::RowId,
+        row_ids: &[<SerialStorageManager as StorageManager>::RowId],
     ) -> Result<(), StorageError> {
-        self.mutate_and_check(
-            table_id,
-            |proxy| proxy.delete_row(table_id, row_id),
-            || format!("row {row_id} in table {table_id}"),
-        )
+        if self.head.get_table_name(table_id).is_none() {
+            return Err(StorageError::NotFound(format!("table {table_id}")));
+        }
+
+        for &row_id in row_ids {
+            if !self.head.row_exists(table_id, row_id) {
+                return Err(StorageError::NotFound(format!(
+                    "row {row_id} in table {table_id}"
+                )));
+            }
+        }
+
+        self.try_commit(table_id, |commit| {
+            let mut delta = TableDelta::empty_data();
+            if let TableDelta::Data { deleted_rows, .. } = &mut delta {
+                for &row_id in row_ids {
+                    deleted_rows.insert(row_id);
+                }
+            }
+            commit.tables.insert(table_id, delta);
+            Ok(())
+        })
     }
 
     async fn insert(
         &mut self,
         table_id: <SerialStorageManager as StorageManager>::TableId,
-        values: &[Value],
-    ) -> Result<<SerialStorageManager as StorageManager>::RowId, StorageError> {
-        self.mutate_and_check(
-            table_id,
-            |proxy| proxy.insert_row(table_id, values.to_vec()),
-            || format!("table {table_id}"),
-        )
+        values: &[&[Value]],
+    ) -> Result<Vec<<SerialStorageManager as StorageManager>::RowId>, StorageError> {
+        let mut next_id = self
+            .head
+            .last_row_id(table_id)
+            .ok_or_else(|| StorageError::NotFound(format!("table {table_id}")))?;
+
+        let mut new_ids = Vec::with_capacity(values.len());
+        self.try_commit(table_id, |commit| {
+            let mut delta = TableDelta::empty_data();
+            if let TableDelta::Data {
+                last_row_id,
+                upsert_rows,
+                ..
+            } = &mut delta
+            {
+                for row in values {
+                    next_id += 1;
+                    new_ids.push(next_id);
+                    upsert_rows.insert(next_id, row.to_vec());
+                }
+                if !values.is_empty() {
+                    *last_row_id = Some(next_id);
+                }
+            }
+            commit.tables.insert(table_id, delta);
+            Ok(new_ids)
+        })
     }
 
     async fn update(
         &mut self,
         table_id: <SerialStorageManager as StorageManager>::TableId,
-        row_id: <SerialStorageManager as StorageManager>::RowId,
-        values: &[Value],
+        updates: &[(<SerialStorageManager as StorageManager>::RowId, &[Value])],
     ) -> Result<(), StorageError> {
-        self.mutate_and_check(
-            table_id,
-            |proxy| proxy.update_row(table_id, row_id, values.to_vec()),
-            || format!("row {row_id} in table {table_id}"),
-        )
+        if self.head.get_table_name(table_id).is_none() {
+            return Err(StorageError::NotFound(format!("table {table_id}")));
+        }
+
+        for &(row_id, _) in updates {
+            if !self.head.row_exists(table_id, row_id) {
+                return Err(StorageError::NotFound(format!(
+                    "row {row_id} in table {table_id}"
+                )));
+            }
+        }
+
+        self.try_commit(table_id, |commit| {
+            let mut delta = TableDelta::empty_data();
+            if let TableDelta::Data { upsert_rows, .. } = &mut delta {
+                for &(row_id, tuple) in updates {
+                    upsert_rows.insert(row_id, tuple.to_vec());
+                }
+            }
+            commit.tables.insert(table_id, delta);
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
-
     use engine::helpers::{DataType, Value};
-    use futures::{StreamExt, executor::block_on, lock::Mutex};
+    use futures::{StreamExt, executor::block_on};
     use local_engine::storage::{
-        StorageError,
+        StorageError, StorageManager, Transaction,
+        catalog::{CatalogRead, RelationId},
         rows::{RowRead, RowWrite},
-    };
-
-    use crate::serial::{
-        SerialTransaction,
-        data::{
-            Constraint, SerialColumn, SerialConstraint, SerialSchema, SerialTable,
-            shim::{SchemaProxy, TableData},
+        schema::{
+            ColumnSpec, CreateTable, SchemaWrite, TableAlteration,
+            constraints::{ConstraintKind, CreateConstraint},
         },
     };
 
-    fn sample_schema() -> SerialSchema {
-        let mut schema = SerialSchema::new();
-        schema.tables.insert(
-            1,
-            SerialTable {
-                id: 1,
-                name: "items".to_string(),
-                columns: vec![
-                    SerialColumn {
-                        id: 1,
-                        name: "id".to_string(),
-                        data_type: DataType::Int,
-                        not_null: true,
-                    },
-                    SerialColumn {
-                        id: 2,
-                        name: "label".to_string(),
-                        data_type: DataType::Varchar { max_length: 32 },
-                        not_null: false,
-                    },
-                ],
-                constraints: HashMap::new(),
-                rows: HashMap::from([
-                    (1, vec![Value::Int(10), Value::String("alpha".into())]),
-                    (2, vec![Value::Int(20), Value::Null]),
-                ]),
-                current_row_id: 3,
-                current_column_id: 3,
-                current_constraint_id: 1,
+    use crate::serial::SerialStorageManager;
+
+    fn setup_manager_with_users() -> (SerialStorageManager, u64) {
+        let mgr = SerialStorageManager::new();
+        let mut tx = block_on(mgr.begin_transaction()).unwrap();
+        let table_id = block_on(tx.create_table(CreateTable {
+            name: "users".to_string(),
+            columns: vec![
+                ColumnSpec {
+                    name: "id".to_string(),
+                    data_type: DataType::Int,
+                    is_nullable: false,
+                },
+                ColumnSpec {
+                    name: "email".to_string(),
+                    data_type: DataType::Varchar { max_length: 64 },
+                    is_nullable: true,
+                },
+            ],
+        }))
+        .unwrap();
+
+        block_on(tx.create_constraint(
+            table_id,
+            CreateConstraint {
+                name: "pk_users".to_string(),
+                kind: ConstraintKind::PrimaryKey { columns: vec![1] },
             },
-        );
-        schema
-    }
+        ))
+        .unwrap();
 
-    fn tx_with_schema(schema: SerialSchema) -> SerialTransaction {
-        let mutex = Arc::new(Mutex::new(schema));
-        let guard = block_on(mutex.lock_owned());
-        SerialTransaction {
-            proxy: SchemaProxy::new(guard),
-        }
+        block_on(tx.commit()).unwrap();
+        (mgr, table_id)
     }
 
     #[test]
-    fn test_scan_returns_rows_with_columns_from_schema() {
-        let tx = tx_with_schema(sample_schema());
+    fn test_ddl_dml_and_commit_persists() {
+        let (mgr, table_id) = setup_manager_with_users();
 
-        let stream = block_on(tx.scan(1)).unwrap();
-        let mut rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        rows.sort_by_key(|r| r.row_id);
+        let mut tx = block_on(mgr.begin_transaction()).unwrap();
+        let ids = block_on(tx.insert(
+            table_id,
+            &[
+                &[Value::Int(1), Value::String("a@x.com".into())],
+                &[Value::Int(2), Value::String("b@x.com".into())],
+            ],
+        ))
+        .unwrap();
+        assert_eq!(ids, vec![1, 2]);
 
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].columns.len(), 2);
-        assert_eq!(rows[0].columns[0].spec.name, "id");
-        assert!(!rows[0].columns[0].spec.is_nullable);
-        assert_eq!(rows[0].columns[1].spec.name, "label");
-        assert!(rows[0].columns[1].spec.is_nullable);
-        assert_eq!(rows[0].row_id, 1);
-        assert_eq!(rows[0].values, vec![Value::Int(10), Value::String("alpha".into())]);
-        assert_eq!(rows[1].row_id, 2);
-        assert_eq!(rows[1].values, vec![Value::Int(20), Value::Null]);
-    }
+        block_on(tx.update(
+            table_id,
+            &[(2, &[Value::Int(2), Value::String("b2@x.com".into())])],
+        ))
+        .unwrap();
+        block_on(tx.delete(table_id, &[1])).unwrap();
+        block_on(tx.commit()).unwrap();
 
-    #[test]
-    fn test_scan_merges_shim_rows_and_columns() {
-        let mut tx = tx_with_schema(sample_schema());
-        tx.proxy.shim.insert(
-            1,
-            TableData::Data {
-                upsert_rows: HashMap::from([
-                    (2, vec![Value::Int(20)]),
-                    (3, vec![Value::Int(30)]),
-                ]),
-                deleted_rows: vec![1],
-                deleted_columns: vec![2],
-                upsert_columns: HashMap::new(),
-                deleted_constraints: Vec::new(),
-                upsert_constraints: HashMap::new(),
-            },
-        );
-
-        let stream = block_on(tx.scan(1)).unwrap();
-        let mut rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        rows.sort_by_key(|r| r.row_id);
-
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].columns.len(), 1);
-        assert_eq!(rows[0].columns[0].spec.name, "id");
-        assert_eq!(rows[0].row_id, 2);
-        assert_eq!(rows[0].values, vec![Value::Int(20)]);
-        assert_eq!(rows[1].row_id, 3);
-        assert_eq!(rows[1].values, vec![Value::Int(30)]);
-    }
-
-    #[test]
-    fn test_scan_missing_or_tombstoned_table_returns_not_found() {
-        let mut tx = tx_with_schema(sample_schema());
-        assert!(matches!(block_on(tx.scan(99)), Err(StorageError::NotFound(_))));
-
-        tx.proxy.delete_table(1);
-        assert!(matches!(block_on(tx.scan(1)), Err(StorageError::NotFound(_))));
-    }
-
-    fn constrained_schema() -> SerialSchema {
-        let mut schema = sample_schema();
-        schema.tables.get_mut(&1).unwrap().constraints.insert(
-            1,
-            SerialConstraint {
-                id: 1,
-                constraint: Constraint::PrimaryKey { columns: vec![1] },
-            },
-        );
-        schema
-    }
-
-    #[test]
-    fn test_row_write_insert_update_delete() {
-        let mut tx = tx_with_schema(constrained_schema());
-
-        let row_id = block_on(tx.insert(1, &[Value::Int(30), Value::String("gamma".into())])).unwrap();
-        assert_eq!(row_id, 3);
-
-        block_on(tx.update(1, 2, &[Value::Int(20), Value::String("beta".into())])).unwrap();
-        block_on(tx.delete(1, 1)).unwrap();
-
-        let stream = block_on(tx.scan(1)).unwrap();
-        let mut rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        rows.sort_by_key(|r| r.row_id);
-
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].row_id, 2);
-        assert_eq!(rows[0].values, vec![Value::Int(20), Value::String("beta".into())]);
-        assert_eq!(rows[1].row_id, 3);
-        assert_eq!(rows[1].values, vec![Value::Int(30), Value::String("gamma".into())]);
-    }
-
-    #[test]
-    fn test_row_write_reverts_on_constraint_violation() {
-        let mut tx = tx_with_schema(constrained_schema());
-
-        // Violates NOT NULL on column 1 when shim has no prior entry -> shim stays empty
-        let err = block_on(tx.insert(1, &[Value::Null, Value::String("bad".into())])).unwrap_err();
-        assert!(matches!(err, StorageError::ConstraintViolation(_)));
-        assert!(!tx.proxy.shim.contains_key(&1));
-
-        // Perform a valid insert so shim now has state
-        let valid_id = block_on(tx.insert(1, &[Value::Int(30), Value::String("gamma".into())])).unwrap();
-        assert_eq!(valid_id, 3);
-
-        // Violates PK uniqueness on insert -> reverts to prior shim state (only row 3 added)
-        let err = block_on(tx.insert(1, &[Value::Int(10), Value::String("dup".into())])).unwrap_err();
-        assert!(matches!(err, StorageError::ConstraintViolation(_)));
-
-        // Violates PK uniqueness on update -> reverts row 3 back to (30, "gamma")
-        let err = block_on(tx.update(1, 3, &[Value::Int(20), Value::String("dup".into())])).unwrap_err();
-        assert!(matches!(err, StorageError::ConstraintViolation(_)));
-
-        let stream = block_on(tx.scan(1)).unwrap();
-        let mut rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        rows.sort_by_key(|r| r.row_id);
-
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[2].row_id, 3);
-        assert_eq!(rows[2].values, vec![Value::Int(30), Value::String("gamma".into())]);
-    }
-
-    #[test]
-    fn test_row_write_missing_targets_return_not_found() {
-        let mut tx = tx_with_schema(constrained_schema());
-
+        let tx2 = block_on(mgr.begin_transaction()).unwrap();
         assert!(matches!(
-            block_on(tx.insert(99, &[Value::Int(1)])),
-            Err(StorageError::NotFound(_))
+            block_on(tx2.resolve_relation("users")).unwrap(),
+            Some(RelationId::Table(id)) if id == table_id
         ));
+        let stream = block_on(tx2.scan(table_id)).unwrap();
+        let rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row_id, 2);
+        assert_eq!(
+            rows[0].values,
+            vec![Value::Int(2), Value::String("b2@x.com".into())]
+        );
+    }
+
+    #[test]
+    fn test_failed_commit_drops_delta_and_preserves_prior_state() {
+        let (mgr, table_id) = setup_manager_with_users();
+
+        let mut tx = block_on(mgr.begin_transaction()).unwrap();
+        block_on(tx.insert(table_id, &[&[Value::Int(1), Value::Null]])).unwrap();
+
+        // Batch insert where second row duplicates PK -> whole batch commit is dropped
+        let err = block_on(tx.insert(
+            table_id,
+            &[
+                &[Value::Int(2), Value::Null],
+                &[Value::Int(1), Value::Null],
+            ],
+        ))
+        .unwrap_err();
+        assert!(matches!(err, StorageError::ConstraintViolation(_)));
+
+        // Only row 1 from the first insert should be visible
+        let stream = block_on(tx.scan(table_id)).unwrap();
+        let rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values, vec![Value::Int(1), Value::Null]);
+    }
+
+    #[test]
+    fn test_rollback_discards_changes_and_ddl_works() {
+        let (mgr, table_id) = setup_manager_with_users();
+
+        let mut tx = block_on(mgr.begin_transaction()).unwrap();
+        block_on(tx.alter_table(
+            table_id,
+            TableAlteration::Rename {
+                name: "accounts".to_string(),
+            },
+        ))
+        .unwrap();
+        block_on(tx.alter_table(
+            table_id,
+            TableAlteration::RenameColumn {
+                column_id: 2,
+                name: "mail".to_string(),
+            },
+        ))
+        .unwrap();
         assert!(matches!(
-            block_on(tx.update(1, 999, &[Value::Int(1), Value::Null])),
-            Err(StorageError::NotFound(_))
+            block_on(tx.resolve_relation("accounts")).unwrap(),
+            Some(RelationId::Table(id)) if id == table_id
         ));
+        let col = block_on(tx.get_column(table_id, 2)).unwrap().unwrap();
+        assert_eq!(col.spec.name, "mail");
+
+        tx.rollback().unwrap();
+
+        let mut tx2 = block_on(mgr.begin_transaction()).unwrap();
         assert!(matches!(
-            block_on(tx.delete(1, 999)),
+            block_on(tx2.resolve_relation("users")).unwrap(),
+            Some(RelationId::Table(id)) if id == table_id
+        ));
+        assert!(block_on(tx2.resolve_relation("accounts")).unwrap().is_none());
+
+        block_on(tx2.drop_constraint(table_id, 1)).unwrap();
+        block_on(tx2.drop_table(table_id)).unwrap();
+        assert!(block_on(tx2.resolve_relation("users")).unwrap().is_none());
+        assert!(matches!(
+            block_on(tx2.scan(table_id)),
             Err(StorageError::NotFound(_))
         ));
     }

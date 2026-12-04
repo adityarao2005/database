@@ -159,6 +159,7 @@ impl RowWrite<SerialStorageManager> for SerialTransaction {
 
 #[cfg(test)]
 mod tests {
+    use engine::Client;
     use engine::helpers::{DataType, Value};
     use futures::{StreamExt, executor::block_on};
     use local_engine::storage::{
@@ -172,6 +173,7 @@ mod tests {
     };
 
     use crate::serial::SerialStorageManager;
+    use local_engine::LocalEngine;
 
     fn setup_manager_with_users() -> (SerialStorageManager, u64) {
         let mgr = SerialStorageManager::new();
@@ -318,5 +320,36 @@ mod tests {
             block_on(tx2.scan(table_id)),
             Err(StorageError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn test_dropping_unfinished_storage_transaction_discards_changes() {
+        let (mgr, table_id) = setup_manager_with_users();
+
+        let mut tx = block_on(mgr.begin_transaction()).unwrap();
+        block_on(tx.insert(table_id, &[&[Value::Int(1), Value::Null]])).unwrap();
+        drop(tx);
+
+        // Acquiring another transaction also proves that dropping the first one
+        // released the serial provider's lock.
+        let tx = block_on(mgr.begin_transaction()).unwrap();
+        let stream = block_on(tx.scan(table_id)).unwrap();
+        let rows: Vec<_> = block_on(stream.collect::<Vec<_>>())
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn test_local_client_can_drop_connection_after_transaction_guard() {
+        let client = Client::new(LocalEngine::new(SerialStorageManager::new()));
+        let mut connection = block_on(client.connect()).unwrap();
+
+        // Safe Rust prevents dropping the borrowed connection first. Dropping
+        // the unfinished guard requests rollback before connection destruction.
+        let transaction = block_on(connection.begin_transaction()).unwrap();
+        drop(transaction);
+        drop(connection);
     }
 }

@@ -96,7 +96,67 @@ classDiagram
 
 The diagram shows the internal workings of the database, notice how the `StorageManager` and `Transaction` are traits, this is because we've designed it for people to drop in their own concurrency and storage implementation while we work on the abstractions for managing the table data. Implementations for these different local storage backends can be found here: [in memory](../../in-memory-storage/) and [file based storage](../../file-storage/).
 
-This is how interaction with the database can be modeled as a series of actions:
+## Local connection and transaction lifecycle
+
+The local connection handle owns at most one storage transaction. The public
+`Transaction<'conn, H>` guard holds an exclusive mutable borrow of its connection
+handle, so callers cannot execute through the connection, begin another
+transaction, or drop the connection while the guard is alive. Dropping an
+unfinished public guard calls the handle's synchronous rollback operation before
+the connection can be used or dropped again.
+
+The following state machine shows the lifecycle boundary for a general local
+connection handle. It includes provider responsibilities when the handle or its
+stored transaction is dropped:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: connect succeeds
+
+    Idle --> Active: begin succeeds and stores a storage transaction
+    Idle --> Idle: begin rejected with no transaction stored
+
+    Active --> Idle: commit completes successfully
+    Active --> Idle: explicit rollback succeeds
+    Active --> Idle: unfinished public guard drops and rollback succeeds
+    Active --> Unusable: commit fails or its polled future is cancelled
+    Active --> Unusable: rollback fails, including rollback from guard drop
+
+    Active --> Aborted: statement failure requires transaction rollback
+    Aborted --> Idle: rollback succeeds
+    Aborted --> Unusable: rollback fails
+
+    Idle --> Dropped: connection drops its backend handle
+    Active --> Dropped: backend handle drops stored transaction
+    Aborted --> Dropped: backend handle drops stored transaction
+    Unusable --> Dropped: connection drops unusable backend handle
+```
+
+`Aborted` is a planned execution state: SQL execution is not implemented yet.
+Today, local commit and rollback failures conservatively leave the handle
+`Unusable`. A polled commit future can be cancelled; the handle has already moved
+its transaction out and marked itself unusable, while dropping the future drops
+the transaction value. The provider must make that cancellation safe and must not
+let the connection be reused with uncertain state.
+
+The `Active --> Dropped` edge describes destruction of a backend handle that
+still owns a storage transaction. The provider's `Transaction::drop` contract
+requires it to discard uncommitted changes and release resources without
+publishing them. In ordinary safe use through `Connection::begin_transaction`,
+the public guard borrows the connection, so dropping the guard first invokes
+rollback; dropping the connection then drops an idle handle. Storage providers
+must still honor rollback-on-drop because local handles own their transaction
+values and internal paths may destroy a handle directly. The serial in-memory
+provider stages changes until `commit` applies them, so dropping its transaction
+discards the staged changes and releases its lock.
+
+This separates three operations: `Transaction::drop` requests rollback through
+the connection handle; dropping a backend handle drops any transaction value it
+still owns; and the provider defines how dropping its transaction aborts staged
+work and releases provider resources. There is no separate asynchronous
+connection-close hook in the current `ConnectionHandle` API.
+
+The broader SQL interaction can be modeled as a series of actions:
 ```mermaid
 stateDiagram-v2
 
@@ -108,7 +168,7 @@ stateDiagram-v2
 
     Connection.execute_query() --> execute_query
     execute_query --> connection_event
-    connection_event --> Connection.close()
+    connection_event --> drop_connection
 
     state execute_query {
         [*] --> sql_handling
@@ -166,10 +226,12 @@ stateDiagram-v2
         post_process_query --> [*]
     }
 
-    Connection.close() --> [*]
+    drop_connection --> [*]
 ```
 
-Concurrent reads and writes and version control is based on the "storage provider".
+Dropping a connection drops its backend handle. An unfinished public transaction
+guard must be dropped first and requests rollback before connection destruction.
+Concurrent reads and writes and version control is based on the storage provider.
 
 ## Transactional catalog and storage interface
 

@@ -217,12 +217,14 @@ Backend implementations must:
 If the completion sender disappears, `wait` returns `TransactionError::CompletionLost`.
 That indicates loss of confirmation, not a known commit or rollback outcome.
 
-`Connection::drop` currently calls the synchronous `ConnectionHandle::close(&mut
-self)` hook. This hook must release resources or arrange cleanup that survives
-handle destruction, without committing unfinished work. It should not panic or
-block waiting for asynchronous work. It returns no error or completion, so callers
-cannot currently await connection closure or observe cleanup failure. A consuming,
-fallible async `Connection::close(self)` is a possible future extension.
+`Connection::drop` drops the owned backend handle; the current
+`ConnectionHandle` trait has no separate close hook. A live public transaction
+guard exclusively borrows the connection, so it must be dropped first. Dropping
+an unfinished guard synchronously requests rollback. Backend-handle destruction
+then drops any storage transaction it still owns, and each provider must ensure
+that dropping an unfinished transaction discards unpublished changes and releases
+resources. A consuming, fallible async `Connection::close(self)` could be added
+later if callers need to await closure or observe cleanup errors.
 
 These are backend contracts; the generic wrappers alone do not enforce database
 atomicity, operation ordering, or cleanup progress.

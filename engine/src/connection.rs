@@ -46,7 +46,9 @@ pub trait ConnectionHandle: Executable {
 /// An owned session wrapping a backend-specific handle.
 ///
 /// The connection cannot outlive its creating engine.
-/// Dropping this wrapper calls [`ConnectionHandle::close`].
+/// Dropping this wrapper drops its backend handle. If a transaction guard is
+/// alive, Rust's borrow rules require that guard to be dropped first; an
+/// unfinished guard requests rollback before the connection can be dropped.
 pub struct Connection<'engine, H: ConnectionHandle> {
     handle: H,
     _engine: PhantomData<&'engine ()>,

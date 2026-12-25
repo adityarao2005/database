@@ -141,13 +141,15 @@ assigned IDs appear in returned metadata. Renames use `TableAlteration`.
 Catalog lookups return `Result<Option<_>, StorageError>` and row streams yield
 storage errors independently of public query execution errors. Providers validate
 `rows::IndexSearch` against `schema::IndexAccess` and return explicit unsupported
-errors rather than silently changing a lookup into a scan. These interfaces do
-not yet have a working storage provider.
+errors rather than silently changing a lookup into a scan. Both serial memory
+and paged file providers implement these interfaces. For working file-backed SQL,
+see the [embedded example](../../file-storage/examples/embedded.rs) and
+[file storage usage](../../file-storage/README.md).
 
 Recoverable operation errors must leave a provider transaction unchanged and
 usable. Fatal errors require aborted-transaction cleanup or connection invalidation;
 `StorageError::aborts_transaction()` identifies fatal errors (`Conflict` and
-`Unusable`), but execution-side state transitions remain to be implemented. SQL statements spanning
+`Unusable`). Local execution applies transaction-abort/cleanup transitions. SQL statements spanning
 multiple operations need transaction rollback on failure until statement recovery
 exists. See the [transaction and expression decisions](../design/storage_api.md)
 for intended guarantees and known implementation gaps. Defaults/check expressions

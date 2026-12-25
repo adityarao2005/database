@@ -91,6 +91,13 @@ dependencies = [
 [[package]]
 name = "file-storage"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "engine",
+ "futures",
+ "in-memory-storage",
+ "local-engine",
+]
 
 [[package]]
 name = "find-msvc-tools"

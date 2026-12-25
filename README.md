@@ -9,3 +9,5 @@ You may find design docs in [here](./docs/design/README.md)
 ## Usage
 
 You may find usage docs in [here](./docs/usage/README.md)
+
+Contains AI generated code.

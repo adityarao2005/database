@@ -296,8 +296,11 @@ the current Rust API and its remaining gaps.
   Creation inputs, explicit alterations, index ranges, and fallible view
   replacement preserving identity still need their final Rust types.
 
-`Catalog`, `QueryExecutor`, and `QueryManager` remain future implementation work.
-This interface establishes their storage boundary without specifying their APIs.
+The query module now provides syntax lowering and transaction-visible DQL/DML
+name validation; see [SQL preparation](./sql_preparation.md) for its supported
+subset and public APIs. Catalog relation lookup is implemented through storage
+metadata. DDL coordination, execution, and logical/physical planning remain
+future work.
 
 ### Definitions and lookup
 
@@ -484,8 +487,9 @@ open. These must not be silently selected by individual storage providers:
 - **Isolation and constraint protection:** choose the minimum isolation contract
   for engine validation, including protection of absent-key checks and foreign-key
   checks. Atomic writes alone do not prevent concurrent constraint violations.
-- **Identifier rules:** specify quoted and unquoted name comparison and the
-  namespace for index names. Table/view name sharing alone does not settle these.
+- **Identifier rules:** SQL preparation folds unquoted names to lowercase and
+  preserves double-quoted names, using exact storage lookups. The namespace for
+  index names still needs to be specified.
 - **Index comparison:** specify key ordering, NULL ordering and uniqueness,
   string comparison, and whether prefix bounds are supported. Composite keys alone
   do not define how ranges compare.

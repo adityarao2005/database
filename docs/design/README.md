@@ -5,8 +5,10 @@
 The `engine` crate now provides the generic `Client<E>`, `Engine`,
 `Connection<H>`, `ConnectionHandle`, `Executable`, and `Transaction` API.
 `local-engine` prepares and executes a single-table SQL subset over pluggable
-storage; `in-memory-storage` provides a serial implementation. Remote execution
-and file persistence remain deferred. The diagrams below describe the intended
+storage; `in-memory-storage` provides a serial implementation and `file-storage`
+provides paged persistence with a bounded buffer pool. See the
+[file storage design](./file_storage.md) for publication, locking and durability
+limits. Remote execution and full crash recovery remain deferred. The diagrams below describe the intended
 architecture; backend-specific classes may still be design targets.
 
 Current execution returns `ResultSet` values with owned row cursors and column

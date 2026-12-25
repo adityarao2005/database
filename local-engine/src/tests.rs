@@ -20,6 +20,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+#[path = "execution_tests.rs"]
+mod execution_tests;
+
 #[derive(Clone, Copy, Default)]
 enum Outcome {
     #[default]
@@ -32,6 +35,7 @@ struct MockStorage {
     begin: Outcome,
     commit: Outcome,
     rollback: Outcome,
+    scan: Outcome,
     begins: AtomicUsize,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
@@ -39,6 +43,7 @@ struct MockStorage {
 struct MockTx {
     commit: Outcome,
     rollback: Outcome,
+    scan: Outcome,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
 }
@@ -56,12 +61,15 @@ impl StorageManager for MockStorage {
     type Tx = MockTx;
     async fn begin_transaction(&self) -> Result<MockTx, TransactionError> {
         self.begins.fetch_add(1, Ordering::SeqCst);
-        if matches!(self.begin, Outcome::Error) {
-            return Err(failure());
+        match self.begin {
+            Outcome::Error => return Err(failure()),
+            Outcome::Pending => return pending().await,
+            Outcome::Success => {}
         }
         Ok(MockTx {
             commit: self.commit,
             rollback: self.rollback,
+            scan: self.scan,
             commits: self.commits.clone(),
             rollbacks: self.rollbacks.clone(),
         })
@@ -74,13 +82,27 @@ impl CatalogRead<MockStorage> for MockTx {
         &self,
         name: &str,
     ) -> Result<Option<RelationId<MockStorage>>, StorageError> {
-        unreachable!("not used by transaction lifecycle tests")
+        Ok((name == "t").then_some(RelationId::Table(())))
     }
     async fn get_table(
         &self,
         id: (),
     ) -> Result<Option<TableDefinition<MockStorage>>, StorageError> {
-        unreachable!("not used by transaction lifecycle tests")
+        Ok(Some(TableDefinition {
+            id: (),
+            name: "t".into(),
+            columns: vec![ColumnDefinition {
+                id: (),
+                spec: crate::storage::schema::ColumnSpec {
+                    name: "id".into(),
+                    data_type: engine::helpers::DataType::Int,
+                    is_nullable: true,
+                },
+            }]
+            .into(),
+            indexes: Arc::new([]),
+            constraints: Arc::new([]),
+        }))
     }
     async fn get_index(
         &self,
@@ -153,7 +175,11 @@ impl SchemaWrite<MockStorage> for MockTx {
 #[allow(unused_variables)]
 impl RowRead<MockStorage> for MockTx {
     async fn scan(&self, id: ()) -> Result<RowStream<MockStorage>, StorageError> {
-        unreachable!("not used by transaction lifecycle tests")
+        match self.scan {
+            Outcome::Pending => pending().await,
+            Outcome::Error => Err(StorageError::Unusable("injected scan failure".into())),
+            Outcome::Success => Ok(Box::pin(EmptyRows)),
+        }
     }
     async fn lookup(
         &self,
@@ -161,6 +187,14 @@ impl RowRead<MockStorage> for MockTx {
         search: IndexSearch,
     ) -> Result<RowStream<MockStorage>, StorageError> {
         unreachable!("not used by transaction lifecycle tests")
+    }
+}
+
+struct EmptyRows;
+impl futures_core::Stream for EmptyRows {
+    type Item = Result<crate::storage::rows::Row<MockStorage>, StorageError>;
+    fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(None)
     }
 }
 
@@ -457,8 +491,7 @@ fn test_nonfinite_lookup_values_are_invalid() {
     }
 }
 
-// Execution is not implemented yet; construct the aborted state directly to test
-// completion independently of the future SQL/error dispatch layer.
+// Construct the aborted state directly to test completion independently of SQL.
 fn abort(handle: &mut LocalConnectionHandle<'_, MockStorage>) {
     let TransactionState::Active(tx) =
         std::mem::replace(&mut handle.current_transaction, TransactionState::Unusable)
@@ -469,7 +502,7 @@ fn abort(handle: &mut LocalConnectionHandle<'_, MockStorage>) {
 }
 
 #[test]
-fn test_aborted_transaction_rejects_begin_and_commit_then_allows_rollback() {
+fn test_aborted_transaction_rejects_begin_and_commit_rolls_back() {
     let engine = engine(MockStorage::default());
     let mut handle = LocalConnectionHandle::new(&engine);
     ready(handle.begin_transaction()).unwrap();
@@ -482,13 +515,8 @@ fn test_aborted_transaction_rejects_begin_and_commit_then_allows_rollback() {
         ready(handle.commit_transaction()),
         Err(TransactionError::InvalidState(_))
     ));
-    assert!(matches!(
-        handle.current_transaction,
-        TransactionState::Aborted(_)
-    ));
     assert_eq!(engine.storage_manager.begins.load(Ordering::SeqCst), 1);
     assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 0);
-    handle.rollback_transaction().unwrap();
     assert!(matches!(handle.current_transaction, TransactionState::Idle));
     assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
     ready(handle.begin_transaction()).unwrap();

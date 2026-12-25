@@ -296,8 +296,12 @@ the current Rust API and its remaining gaps.
   Creation inputs, explicit alterations, index ranges, and fallible view
   replacement preserving identity still need their final Rust types.
 
-`Catalog`, `QueryExecutor`, and `QueryManager` remain future implementation work.
-This interface establishes their storage boundary without specifying their APIs.
+The query module provides syntax lowering and transaction-visible DQL/DML name
+validation. The connection executes the supported single-table subset using
+typed expressions, scans, batched mutations, and materialized SELECT results;
+see [SQL preparation and execution](./sql_preparation.md) for its APIs and limits.
+Catalog lookup and basic DDL use the active storage transaction. Logical
+optimization, index planning, joins, aggregates, and view expansion remain deferred.
 
 ### Definitions and lookup
 
@@ -453,12 +457,13 @@ transaction remains open but aborted until rollback or cleanup completes. Return
 an error does not itself complete rollback. Earlier successful statements and any
 partial work from the failed statement remain uncommitted and cannot be published.
 
-After a statement failure, subsequent SQL execution and `commit` are rejected with a
-transaction-aborted error. A rejected commit must not publish changes or make the
-connection reusable as though rollback had completed. Partial statement work remains
-uncommitted and is discarded together with earlier work in the transaction when
-rollback completes. Statement savepoints and recovery within that transaction
-are not initially supported.
+After a statement failure, subsequent SQL execution is rejected until rollback.
+Attempting `commit` on an aborted transaction performs rollback and returns an
+invalid-state error, because the public guard is consumed by that call. A rejected
+commit must not publish changes; the connection is reusable only after rollback
+succeeds. Partial statement work is discarded together with earlier work in the
+transaction. Statement savepoints and recovery within that transaction are not
+initially supported.
 
 In an explicit transaction, the caller must roll back, or dropping the transaction
 guard must arrange rollback. Since the public guard's `commit` consumes it, the
@@ -484,8 +489,9 @@ open. These must not be silently selected by individual storage providers:
 - **Isolation and constraint protection:** choose the minimum isolation contract
   for engine validation, including protection of absent-key checks and foreign-key
   checks. Atomic writes alone do not prevent concurrent constraint violations.
-- **Identifier rules:** specify quoted and unquoted name comparison and the
-  namespace for index names. Table/view name sharing alone does not settle these.
+- **Identifier rules:** SQL preparation folds unquoted names to lowercase and
+  preserves double-quoted names, using exact storage lookups. The namespace for
+  index names still needs to be specified.
 - **Index comparison:** specify key ordering, NULL ordering and uniqueness,
   string comparison, and whether prefix bounds are supported. Composite keys alone
   do not define how ranges compare.

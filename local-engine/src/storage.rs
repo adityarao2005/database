@@ -50,13 +50,14 @@ impl std::error::Error for StorageError {}
 
 #[async_trait]
 pub trait StorageManager: Sized + Send + Sync {
-    type TableId;
-    type IndexId;
-    type RowId;
-    type ViewId;
-    type ColumnId;
-    type ConstraintId;
-    type Tx: Transaction<Self> + Send;
+    // Execution retains metadata and IDs across asynchronous scans and writes.
+    type TableId: Clone + Send + Sync;
+    type IndexId: Clone + Send + Sync;
+    type RowId: Clone + Send + Sync;
+    type ViewId: Clone + Send + Sync;
+    type ColumnId: Clone + Send + Sync;
+    type ConstraintId: Clone + Send + Sync;
+    type Tx: Transaction<Self> + Send + Sync;
 
     async fn begin_transaction(&self) -> Result<Self::Tx, TransactionError>;
 }

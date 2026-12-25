@@ -296,11 +296,12 @@ the current Rust API and its remaining gaps.
   Creation inputs, explicit alterations, index ranges, and fallible view
   replacement preserving identity still need their final Rust types.
 
-The query module now provides syntax lowering and transaction-visible DQL/DML
-name validation; see [SQL preparation](./sql_preparation.md) for its supported
-subset and public APIs. Catalog relation lookup is implemented through storage
-metadata. DDL coordination, execution, and logical/physical planning remain
-future work.
+The query module provides syntax lowering and transaction-visible DQL/DML name
+validation. The connection executes the supported single-table subset using
+typed expressions, scans, batched mutations, and materialized SELECT results;
+see [SQL preparation and execution](./sql_preparation.md) for its APIs and limits.
+Catalog lookup and basic DDL use the active storage transaction. Logical
+optimization, index planning, joins, aggregates, and view expansion remain deferred.
 
 ### Definitions and lookup
 
@@ -456,12 +457,13 @@ transaction remains open but aborted until rollback or cleanup completes. Return
 an error does not itself complete rollback. Earlier successful statements and any
 partial work from the failed statement remain uncommitted and cannot be published.
 
-After a statement failure, subsequent SQL execution and `commit` are rejected with a
-transaction-aborted error. A rejected commit must not publish changes or make the
-connection reusable as though rollback had completed. Partial statement work remains
-uncommitted and is discarded together with earlier work in the transaction when
-rollback completes. Statement savepoints and recovery within that transaction
-are not initially supported.
+After a statement failure, subsequent SQL execution is rejected until rollback.
+Attempting `commit` on an aborted transaction performs rollback and returns an
+invalid-state error, because the public guard is consumed by that call. A rejected
+commit must not publish changes; the connection is reusable only after rollback
+succeeds. Partial statement work is discarded together with earlier work in the
+transaction. Statement savepoints and recovery within that transaction are not
+initially supported.
 
 In an explicit transaction, the caller must roll back, or dropping the transaction
 guard must arrange rollback. Since the public guard's `commit` consumes it, the

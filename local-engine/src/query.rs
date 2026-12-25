@@ -99,8 +99,8 @@ pub struct Select {
     pub offset: Option<Expression>,
 }
 
-/// Name-based operations. Execution still needs type checking, stable-ID
-/// binding, complete-row assembly, and dependency validation for DDL.
+/// Name-based prepared operations. Execution resolves stable IDs, binds and
+/// checks expressions, assembles complete rows, and validates DDL dependencies.
 pub enum Statement {
     Select(Select),
     Insert {

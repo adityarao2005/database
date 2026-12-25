@@ -1,8 +1,8 @@
 //! Generic database client, session, and transaction API.
 //!
 //! Backend selection uses associated handle types and compile-time dispatch.
-//! Local storage, remote transport, parsing, and execution implementations are
-//! not provided yet. Transaction cleanup is a contract for backend implementors.
+//! The `local-engine` crate supplies local SQL preparation and execution over a
+//! storage provider. Transaction cleanup is a contract for backend implementors.
 
 use crate::{connection::Connection, engine::Engine, helpers::errors::ConnectionError};
 

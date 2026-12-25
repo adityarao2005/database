@@ -15,5 +15,12 @@ DQL/DML relation and column names through the active storage transaction. Call
 `PreparedQuery::validate_parameters` before execution to check supplied values.
 See [supported SQL and preparation contracts](../docs/design/sql_preparation.md).
 
-Query execution, type checking, optimization, DDL coordination, and view expansion
-remain future work; the connection's `execute` method is still a scaffold.
+`Client::new(LocalEngine::new(storage))` now executes the supported single-table
+SQL subset through connections and explicit transaction guards. Execution checks
+expression types, applies SQL NULL logic, assembles complete rows, and performs
+batched storage writes. SELECT results are materialized and returned through the
+public row receiver after successful execution (and commit in autocommit mode).
+
+See [execution behavior and limits](../docs/design/sql_preparation.md#execution)
+and the [end-to-end in-memory tests](../in-memory-storage/tests/sql_execution.rs).
+Joins, aggregates, index lookup by SQL name, and view expansion remain deferred.

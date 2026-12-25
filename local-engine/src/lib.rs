@@ -1,4 +1,5 @@
 pub mod catalog;
+mod execution;
 pub mod query;
 pub mod storage;
 
@@ -55,6 +56,38 @@ enum TransactionState<T> {
     Unusable,
 }
 
+/// A cancelled statement rolls back its implicit transaction or leaves its
+/// explicit transaction aborted. The provider owns cancellation-safe cleanup
+/// when an in-flight begin/commit future is dropped.
+struct StatementTransaction<'a, SM: StorageManager> {
+    state: &'a mut TransactionState<SM::Tx>,
+    tx: Option<SM::Tx>,
+    implicit: bool,
+}
+
+impl<SM: StorageManager> Drop for StatementTransaction<'_, SM> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if self.implicit {
+                *self.state = if tx.rollback().is_ok() {
+                    TransactionState::Idle
+                } else {
+                    TransactionState::Unusable
+                };
+            } else {
+                *self.state = TransactionState::Aborted(tx);
+            }
+        }
+    }
+}
+
+fn transaction_error(error: TransactionError) -> ExecutionError {
+    match error {
+        TransactionError::ConnectionLost(m) => ExecutionError::ConnectionLost(m),
+        _ => ExecutionError::Backend(error.to_string()),
+    }
+}
+
 pub struct LocalConnectionHandle<'engine, SM: StorageManager> {
     engine: &'engine LocalEngine<SM>,
     current_transaction: TransactionState<SM::Tx>,
@@ -75,9 +108,17 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
     async fn begin_transaction(&mut self) -> Result<(), TransactionError> {
         match self.current_transaction {
             TransactionState::Idle => {
-                let tx = self.engine.storage_manager.begin_transaction().await?;
-                self.current_transaction = TransactionState::Active(tx);
-                Ok(())
+                self.current_transaction = TransactionState::Unusable;
+                match self.engine.storage_manager.begin_transaction().await {
+                    Ok(tx) => {
+                        self.current_transaction = TransactionState::Active(tx);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.current_transaction = TransactionState::Idle;
+                        Err(error)
+                    }
+                }
             }
             TransactionState::Active(_) => Err(TransactionError::InvalidState(String::from(
                 "Already in transaction",
@@ -92,6 +133,14 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
     }
 
     async fn commit_transaction(&mut self) -> Result<(), TransactionError> {
+        if matches!(self.current_transaction, TransactionState::Aborted(_)) {
+            // Public commit consumes its guard, so rejected commits must also
+            // clean up the aborted transaction before the session can be reused.
+            self.rollback_transaction()?;
+            return Err(TransactionError::InvalidState(
+                "Transaction has been aborted; changes rolled back".into(),
+            ));
+        }
         if !matches!(self.current_transaction, TransactionState::Active(_)) {
             return Err(TransactionError::InvalidState(String::from(
                 "Not in a transaction",
@@ -142,7 +191,50 @@ impl<'engine, SM: StorageManager> Executable for LocalConnectionHandle<'engine, 
         query: &str,
         values: &[Value],
     ) -> Result<ResultSet, ExecutionError> {
-        todo!("Implement execute for LocalConnectionHandle")
+        let implicit = match self.current_transaction {
+            TransactionState::Idle => true,
+            TransactionState::Active(_) => false,
+            TransactionState::Aborted(_) => {
+                return Err(ExecutionError::InvalidQuery(
+                    "Transaction has been aborted and must be rolled back".into(),
+                ));
+            }
+            TransactionState::Unusable => {
+                return Err(ExecutionError::ConnectionLost(
+                    "Connection is unusable".into(),
+                ));
+            }
+        };
+        if implicit {
+            self.begin_transaction().await.map_err(transaction_error)?;
+        }
+        let TransactionState::Active(tx) =
+            std::mem::replace(&mut self.current_transaction, TransactionState::Unusable)
+        else {
+            return Err(ExecutionError::ConnectionLost(
+                "No usable transaction".into(),
+            ));
+        };
+        let mut guard = StatementTransaction::<SM> {
+            state: &mut self.current_transaction,
+            tx: Some(tx),
+            implicit,
+        };
+        let result = execution::execute::<SM>(
+            guard.tx.as_mut().expect("statement owns its transaction"),
+            query,
+            values,
+        )
+        .await?
+        .into_result()?;
+        let tx = guard.tx.take().expect("statement owns its transaction");
+        if implicit {
+            tx.commit().await.map_err(transaction_error)?;
+            *guard.state = TransactionState::Idle;
+        } else {
+            *guard.state = TransactionState::Active(tx);
+        }
+        Ok(result)
     }
 }
 

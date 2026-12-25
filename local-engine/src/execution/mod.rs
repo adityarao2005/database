@@ -1,11 +1,14 @@
-//! Materialized, single-relation execution over a storage transaction.
+//! Single-relation execution with bounded, temporary result spooling.
 
 mod expression;
+mod sort;
+mod spool;
+#[cfg(test)]
+pub(crate) use spool::{corrupt_next_result, created_paths, fail_next_write};
 
-use std::{cmp::Ordering, future::poll_fn};
+use std::{future::poll_fn, sync::Arc, task::Poll};
 
-use engine::helpers::{DataType, ResultSet, Value, errors::ExecutionError};
-use futures_channel::mpsc;
+use engine::helpers::{Column, DataType, ResultSet, RowSet, Value, errors::ExecutionError};
 
 use crate::{
     catalog::{RelationDefinition, resolve_relation},
@@ -17,10 +20,10 @@ use crate::{
         schema::{SchemaWrite, TableAlteration, TableDefinition},
     },
 };
-use expression::{BoundExpression, assign, assignment_type, compare};
+use expression::{BoundExpression, assign, assignment_type};
 
 pub(crate) enum Output {
-    Rows(Vec<Vec<Value>>),
+    Rows(RowSet),
     Ddl,
     Dml(u64),
 }
@@ -32,18 +35,7 @@ impl Output {
             Self::Dml(count) => ResultSet::DMLSuccess {
                 affected_rows: Some(count),
             },
-            Self::Rows(rows) => {
-                // All evaluation and storage work finishes before returning. No
-                // task, live cursor, or transaction is retained by the receiver.
-                let (mut sender, receiver) = mpsc::channel(rows.len());
-                for row in rows {
-                    sender
-                        .try_send(Ok(row))
-                        .map_err(|e| ExecutionError::Backend(e.to_string()))?;
-                }
-                drop(sender);
-                ResultSet::Rows(receiver)
-            }
+            Self::Rows(rows) => ResultSet::Rows(rows),
         })
     }
 }
@@ -358,13 +350,23 @@ async fn select_rows<SM: StorageManager>(
     let columns = table.as_ref().map(schema).unwrap_or_default();
     let filter = predicate(select.selection.as_ref(), &columns, parameters)?;
     let mut projection = Vec::new();
+    let mut metadata = Vec::new();
     for item in &select.projection {
         match item {
-            Projection::Expression { expr, .. } => {
-                projection.push(BoundExpression::bind(expr, &columns, parameters)?)
+            Projection::Expression { expr, alias } => {
+                let bound = BoundExpression::bind(expr, &columns, parameters)?;
+                let name = alias.clone().unwrap_or_else(|| match expr {
+                    Expression::Column { name, .. } => name.clone(),
+                    _ => format!("expr{}", metadata.len() + 1),
+                });
+                metadata.push(Column {
+                    name,
+                    data_type: bound.data_type.clone().unwrap_or(DataType::Null),
+                });
+                projection.push(bound);
             }
             Projection::Wildcard(_) => {
-                for (name, _) in &columns {
+                for (name, data_type) in &columns {
                     projection.push(BoundExpression::bind(
                         &Expression::Column {
                             relation: None,
@@ -373,6 +375,10 @@ async fn select_rows<SM: StorageManager>(
                         &columns,
                         parameters,
                     )?);
+                    metadata.push(Column {
+                        name: name.clone(),
+                        data_type: data_type.clone(),
+                    });
                 }
             }
         }
@@ -414,78 +420,111 @@ async fn select_rows<SM: StorageManager>(
     };
     let limit = count(select.limit.as_ref(), usize::MAX)?;
     let offset = count(select.offset.as_ref(), 0)?;
-    let source = if let Some(table) = &table {
-        scan::<SM>(tx, table)
-            .await?
-            .into_iter()
-            .map(|r| r.values)
-            .collect()
+    let metadata: Arc<[Column]> = metadata.into();
+    let mut output = spool::Writer::new(projection.len()).map_err(spool::error)?;
+    if limit == 0 {
+        return Ok(Output::Rows(RowSet::new(
+            metadata,
+            output.finish().map_err(spool::error)?,
+        )));
+    }
+    let mut source = if let Some(table) = &table {
+        Some(tx.scan(table.id.clone()).await.map_err(storage_error)?)
     } else {
-        vec![vec![]]
+        None
     };
-    let mut rows = Vec::new();
-    for row in source {
-        if !matches(filter.as_ref(), &row)? {
+    let mut constant_pending = table.is_none();
+    let mut sorter = (!orders.is_empty())
+        .then(|| sort::Sorter::new(select.order_by, orders.len() + projection.len()));
+    let mut skip = offset;
+    let mut produced = 0;
+    let mut scanned = 0;
+    loop {
+        let values = if let Some(source) = &mut source {
+            let Some(row) = poll_fn(|cx| source.as_mut().poll_next(cx)).await else {
+                break;
+            };
+            let row = row.map_err(storage_error)?;
+            let mut values = row.values;
+            let table = table.as_ref().expect("table scan has metadata");
+            if values.len() != table.columns.len() {
+                return Err(ExecutionError::Backend(
+                    "storage returned an invalid row width".into(),
+                ));
+            }
+            for (value, column) in values.iter_mut().zip(table.columns.iter()) {
+                *value = assign(
+                    value.clone(),
+                    &column.spec.data_type,
+                    column.spec.is_nullable,
+                )?;
+            }
+            values
+        } else if constant_pending {
+            constant_pending = false;
+            vec![]
+        } else {
+            break;
+        };
+        scanned += 1;
+        if scanned % sort::BATCH_ROWS == 0 {
+            // Give cancellation a poll boundary even for always-ready providers.
+            let mut yielded = false;
+            poll_fn(|cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        if !matches(filter.as_ref(), &values)? {
             continue;
         }
-        let values = projection
+        if sorter.is_none() && skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let row = projection
             .iter()
-            .map(|e| e.evaluate(&row))
+            .map(|e| e.evaluate(&values))
             .collect::<Result<Vec<_>, _>>()?;
-        let keys = orders
-            .iter()
-            .map(|e| e.evaluate(&row))
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.push((values, keys));
-    }
-    let mut error = None;
-    rows.sort_by(|(_, left), (_, right)| {
-        for ((l, r), order) in left.iter().zip(right).zip(&select.order_by) {
-            let nulls_first = order.nulls_first.unwrap_or(!order.ascending);
-            let result = match (l, r) {
-                (Value::Null, Value::Null) => Ordering::Equal,
-                (Value::Null, _) => {
-                    if nulls_first {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }
-                }
-                (_, Value::Null) => {
-                    if nulls_first {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
-                }
-                _ => match compare(l, r) {
-                    Ok(c) => {
-                        if order.ascending {
-                            c
-                        } else {
-                            c.reverse()
-                        }
-                    }
-                    Err(e) => {
-                        error = Some(e);
-                        Ordering::Equal
-                    }
-                },
-            };
-            if !result.is_eq() {
-                return result;
+        if let Some(sorter) = &mut sorter {
+            let mut keys = orders
+                .iter()
+                .map(|e| e.evaluate(&values))
+                .collect::<Result<Vec<_>, _>>()?;
+            keys.extend(row);
+            sorter.push(keys)?;
+        } else {
+            output.append(&row).map_err(spool::error)?;
+            produced += 1;
+            if produced == limit {
+                break;
             }
         }
-        Ordering::Equal
-    });
-    if let Some(error) = error {
-        return Err(error);
     }
-    Ok(Output::Rows(
-        rows.into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|(values, _)| values)
-            .collect(),
-    ))
+    drop(source);
+    if let Some(sorter) = sorter {
+        let mut sorted = sorter.finish()?;
+        let mut skipped = 0;
+        while produced < limit {
+            let Some(row) = sorted.next_record().map_err(spool::error)? else {
+                break;
+            };
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            output.append(&row[orders.len()..]).map_err(spool::error)?;
+            produced += 1;
+        }
+    }
+    Ok(Output::Rows(RowSet::new(
+        metadata,
+        output.finish().map_err(spool::error)?,
+    )))
 }

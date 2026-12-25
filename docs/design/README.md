@@ -3,13 +3,15 @@
 ## Implementation status
 
 The `engine` crate now provides the generic `Client<E>`, `Engine`,
-`Connection<H>`, `ConnectionHandle`, `Executable`, `Transaction`, and `Completion`
-API. Local and remote engines, SQL preparation, storage, and backend execution
-remain unimplemented. The diagrams below describe the intended architecture;
-backend-specific classes are design targets.
+`Connection<H>`, `ConnectionHandle`, `Executable`, and `Transaction` API.
+`local-engine` prepares and executes a single-table SQL subset over pluggable
+storage; `in-memory-storage` provides a serial implementation. Remote execution
+and file persistence remain deferred. The diagrams below describe the intended
+architecture; backend-specific classes may still be design targets.
 
-Current execution returns `ResultSet` values with channel-backed rows and column
-metadata. Operation-specific errors live in `helpers::errors`. Borrowing row streams
+Current execution returns `ResultSet` values with owned row cursors and column
+metadata. Local results use bounded temporary-file spooling. Operation-specific
+errors live in `helpers::errors`. Borrowing row streams
 from their executing session and a fallible explicit connection-close API remain
 future work. Generate the Rust API reference with `cargo doc --workspace --no-deps`.
 
@@ -233,10 +235,12 @@ atomicity, operation ordering, or cleanup progress.
 
 `Executable::execute` returns `Result<ResultSet, ExecutionError>`:
 
-- `Rows(RowSet)` is a channel receiver yielding `Result<Vec<Value>, RowStreamError>`
-  in output-column order. It currently carries no column metadata. Producers are
-  responsible for validating row widths and ending delivery after an error; the
-  receiver itself does not enforce these rules.
+- `Rows(RowSet)` is an owned `Stream` yielding `Result<Vec<Value>, RowStreamError>`
+  in output-column order. `columns()` exposes ordered names/types before polling,
+  including empty results. RowSet enforces row widths, ends delivery and releases
+  its source on the first error, and supports explicit close or cancellation by
+  drop. The local backend uses bounded temporary result spooling rather than a
+  result-sized channel; see [result delivery](./result_delivery.md).
 - `DMLSuccess { affected_rows: Option<u64> }` reports successful data modification.
 - `DDLSuccess` reports successful schema modification.
 
@@ -293,12 +297,14 @@ The actual result determines the variant, rather than the statement category.
 For example, a mutation with `RETURNING` would return rows if that feature is added.
 DDL reports command success without manufacturing an empty row stream.
 
-A row stream borrows the executing connection or transaction mutably. It must be
-consumed or dropped before another operation, transaction completion, or connection
-closure. Outside an explicit transaction, successful execution commits implicitly;
-for streamed results this includes reaching successful stream completion. The
-implementation must define cleanup for abandoned streams and ensure rollback on
-failure before session reuse. Explicit transactions commit only through `commit`.
+Borrowed live streams remain a possible future API. The implemented local RowSet
+owns a temporary snapshot result and permits another operation, transaction
+completion, or connection closure while rows remain unread. Outside an explicit
+transaction, execution commits after producing the spool and before returning
+rows. Production errors roll back; later delivery errors cannot undo a commit.
+Explicit transactions commit only through `commit`; delivery failures observed
+while the originating transaction is active mark it aborted. The
+[result delivery design](./result_delivery.md) defines the current contract.
 
 The same execution entry point handles DML and DDL, including CREATE/DROP INDEX
 and ALTER TABLE/VIEW/INDEX. The local engine validates DDL against its catalog and
@@ -330,6 +336,8 @@ channel behavior, cancelled row waits, and completion delivery. Compile-fail
 Rustdoc examples check engine/client lifetimes, exclusive transaction borrowing,
 and transaction consumption. Run all of them with `cargo test --workspace`.
 
-Row sets currently own their channels without borrowing their executing session;
-these tests do not claim compile-time exclusion of operations while rows are live.
-Backend serialization and cleanup contracts remain necessary.
+Row sets own their sources without borrowing their executing session. Tests check
+metadata for empty results, terminal source/width errors, cancelled waits, and
+immediate cleanup on close/drop. Backend transaction and delivery contracts remain
+necessary; local tests additionally cover spooling, bounded sort batches, early
+LIMIT, producer cancellation, and generation-scoped transaction failure signals.

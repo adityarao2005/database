@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use futures_channel::{mpsc};
+use futures_core::Stream;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 /// Errors grouped by the operation that can produce them.
 ///
@@ -151,6 +155,9 @@ pub mod errors {
 
 use errors::{RowAccessError, RowStreamError};
 
+#[cfg(test)]
+#[path = "result_tests.rs"]
+mod result_tests;
 
 /// A scalar SQL parameter or a value in a buffered result row.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +190,7 @@ pub enum ResultSet {
 }
 
 /// Metadata for one output column. Names may be duplicated.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     /// The output name, including any SQL alias.
     pub name: String,
@@ -233,14 +241,81 @@ impl Row {
     }
 }
 
-/// Bounded channel receiver yielding values in output-column order.
-///
-/// Producers validate row widths and stop sending after an execution error.
-/// The receiver carries no column metadata and does not enforce either rule.
-/// Poll using [`futures_core::Stream::poll_next`] or a stream extension trait.
-pub type RowSet = mpsc::Receiver<Result<Vec<Value>, RowStreamError>>;
+type RowSource = Pin<Box<dyn Stream<Item = Result<Vec<Value>, RowStreamError>> + Send>>;
+
+/// Owned result cursor. Metadata exists before polling, even for empty results.
+/// A row-width or source error is terminal and immediately releases the source.
+/// Dropping or closing the cursor releases its source; source implementations
+/// must cancel any producer work when dropped.
+pub struct RowSet {
+    columns: Arc<[Column]>,
+    source: Option<RowSource>,
+    on_error: Vec<Box<dyn FnMut() + Send>>,
+}
+
+impl RowSet {
+    pub fn new(
+        columns: Arc<[Column]>,
+        source: impl Stream<Item = Result<Vec<Value>, RowStreamError>> + Send + 'static,
+    ) -> Self {
+        Self {
+            columns,
+            source: Some(Box::pin(source)),
+            on_error: Vec::new(),
+        }
+    }
+
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// Release the source now. Metadata remains available after close/EOF.
+    pub fn close(&mut self) {
+        self.source = None;
+        self.on_error.clear();
+    }
+
+    /// Backends can invalidate the originating transaction on delivery failure.
+    pub fn add_error_handler(&mut self, handler: impl FnMut() + Send + 'static) {
+        self.on_error.push(Box::new(handler));
+    }
+}
+
+impl Stream for RowSet {
+    type Item = Result<Vec<Value>, RowStreamError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(source) = &mut this.source else {
+            return Poll::Ready(None);
+        };
+        let result = match source.as_mut().poll_next(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => {
+                this.close();
+                return Poll::Ready(None);
+            }
+            Poll::Ready(Some(Ok(row))) if row.len() != this.columns.len() => {
+                Err(RowStreamError::InvalidRowWidth {
+                    expected: this.columns.len(),
+                    actual: row.len(),
+                })
+            }
+            Poll::Ready(Some(result)) => result,
+        };
+        if result.is_err() {
+            this.source = None;
+            for mut handler in std::mem::take(&mut this.on_error) {
+                handler();
+            }
+        }
+        Poll::Ready(Some(result))
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DataType {
+    /// A null-only output expression with no inferred concrete SQL type.
+    Null,
     /// Fixed-length text.
     Char { length: usize },
     /// Text with a maximum length.
@@ -260,7 +335,8 @@ pub enum DataType {
 #[cfg(test)]
 mod tests {
 
-use super::*;
+    use super::*;
+    use futures_channel::mpsc;
     use futures_core::Stream;
     use std::{
         future::{Future, poll_fn},
@@ -302,7 +378,7 @@ use super::*;
 
     #[test]
     fn bounded_delivery_applies_backpressure_and_drop_closes_receiver() {
-        let (mut sender, rows): (_, RowSet) = mpsc::channel(0);
+        let (mut sender, rows) = mpsc::channel::<Result<Vec<Value>, RowStreamError>>(0);
         // futures-channel reserves one slot for each sender, even at capacity zero.
         sender.try_send(Ok(vec![])).unwrap();
         assert!(sender.try_send(Ok(vec![])).unwrap_err().is_full());
@@ -362,7 +438,9 @@ use super::*;
         }
     }
 
-    fn next_ready(rows: &mut RowSet) -> Option<Result<Vec<Value>, RowStreamError>> {
+    fn next_ready<S: Stream<Item = Result<Vec<Value>, RowStreamError>> + Unpin>(
+        rows: &mut S,
+    ) -> Option<Result<Vec<Value>, RowStreamError>> {
         let mut future = std::pin::pin!(poll_fn(|cx| std::pin::Pin::new(&mut *rows).poll_next(cx)));
         match future
             .as_mut()

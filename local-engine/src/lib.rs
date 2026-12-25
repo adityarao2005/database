@@ -12,6 +12,10 @@ use engine::{
         errors::{ConnectionError, ExecutionError, TransactionError},
     },
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::storage::{StorageManager, Transaction};
 
@@ -91,6 +95,7 @@ fn transaction_error(error: TransactionError) -> ExecutionError {
 pub struct LocalConnectionHandle<'engine, SM: StorageManager> {
     engine: &'engine LocalEngine<SM>,
     current_transaction: TransactionState<SM::Tx>,
+    stream_failure: Arc<AtomicBool>,
 }
 
 impl<'engine, SM: StorageManager> LocalConnectionHandle<'engine, SM> {
@@ -99,6 +104,18 @@ impl<'engine, SM: StorageManager> LocalConnectionHandle<'engine, SM> {
         Self {
             engine,
             current_transaction: TransactionState::Idle,
+            stream_failure: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn observe_stream_failure(&mut self) {
+        if self.stream_failure.swap(false, Ordering::AcqRel) {
+            let state =
+                std::mem::replace(&mut self.current_transaction, TransactionState::Unusable);
+            self.current_transaction = match state {
+                TransactionState::Active(tx) => TransactionState::Aborted(tx),
+                state => state,
+            };
         }
     }
 }
@@ -106,11 +123,13 @@ impl<'engine, SM: StorageManager> LocalConnectionHandle<'engine, SM> {
 #[async_trait]
 impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'engine, SM> {
     async fn begin_transaction(&mut self) -> Result<(), TransactionError> {
+        self.observe_stream_failure();
         match self.current_transaction {
             TransactionState::Idle => {
                 self.current_transaction = TransactionState::Unusable;
                 match self.engine.storage_manager.begin_transaction().await {
                     Ok(tx) => {
+                        self.stream_failure = Arc::new(AtomicBool::new(false));
                         self.current_transaction = TransactionState::Active(tx);
                         Ok(())
                     }
@@ -133,6 +152,7 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
     }
 
     async fn commit_transaction(&mut self) -> Result<(), TransactionError> {
+        self.observe_stream_failure();
         if matches!(self.current_transaction, TransactionState::Aborted(_)) {
             // Public commit consumes its guard, so rejected commits must also
             // clean up the aborted transaction before the session can be reused.
@@ -161,6 +181,7 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
     }
 
     fn rollback_transaction(&mut self) -> Result<(), TransactionError> {
+        self.observe_stream_failure();
         if !matches!(
             self.current_transaction,
             TransactionState::Active(_) | TransactionState::Aborted(_)
@@ -191,6 +212,7 @@ impl<'engine, SM: StorageManager> Executable for LocalConnectionHandle<'engine, 
         query: &str,
         values: &[Value],
     ) -> Result<ResultSet, ExecutionError> {
+        self.observe_stream_failure();
         let implicit = match self.current_transaction {
             TransactionState::Idle => true,
             TransactionState::Active(_) => false,
@@ -215,18 +237,31 @@ impl<'engine, SM: StorageManager> Executable for LocalConnectionHandle<'engine, 
                 "No usable transaction".into(),
             ));
         };
+        let stream_failure = self.stream_failure.clone();
         let mut guard = StatementTransaction::<SM> {
             state: &mut self.current_transaction,
             tx: Some(tx),
             implicit,
         };
-        let result = execution::execute::<SM>(
+        let mut result = execution::execute::<SM>(
             guard.tx.as_mut().expect("statement owns its transaction"),
             query,
             values,
         )
         .await?
         .into_result()?;
+        if !implicit {
+            if stream_failure.load(Ordering::Acquire) {
+                return Err(ExecutionError::InvalidQuery(
+                    "Transaction aborted by result delivery failure".into(),
+                ));
+            }
+            if let ResultSet::Rows(rows) = &mut result {
+                rows.add_error_handler(move || {
+                    stream_failure.store(true, Ordering::Release);
+                });
+            }
+        }
         let tx = guard.tx.take().expect("statement owns its transaction");
         if implicit {
             tx.commit().await.map_err(transaction_error)?;

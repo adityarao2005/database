@@ -102,6 +102,8 @@ pub trait Storage: Send + Sync {
     fn last_row_id(&self, table_id: TableId) -> Option<RowId>;
     fn last_constraint_id(&self, table_id: TableId) -> Option<ConstraintId>;
     fn row_exists(&self, table_id: TableId, row_id: RowId) -> bool;
+    /// Copy one tuple from this immutable snapshot, without buffering a scan.
+    fn get_row(&self, table_id: TableId, row_id: RowId) -> Option<RowData>;
     fn apply_to(&self, schema: &mut SerialSchema);
 }
 
@@ -193,6 +195,16 @@ impl BaseStorage {
 }
 
 impl Storage for BaseStorage {
+    fn get_row(&self, table_id: TableId, row_id: RowId) -> Option<RowData> {
+        let tuple = self
+            .schema
+            .tables
+            .get(&table_id)?
+            .rows
+            .get(&row_id)?
+            .clone();
+        Some(RowData { tuple, row_id })
+    }
     fn resolve_table(&self, name: &str) -> Option<TableId> {
         self.schema
             .tables
@@ -307,6 +319,32 @@ impl Commit {
 }
 
 impl Storage for Commit {
+    fn get_row(&self, table_id: TableId, row_id: RowId) -> Option<RowData> {
+        match self.tables.get(&table_id) {
+            None => self.parent.get_row(table_id, row_id),
+            Some(TableDelta::Tombstone) => None,
+            Some(TableDelta::Create(table)) => table.rows.get(&row_id).map(|tuple| RowData {
+                tuple: tuple.clone(),
+                row_id,
+            }),
+            Some(TableDelta::Data {
+                upsert_rows,
+                deleted_rows,
+                ..
+            }) => {
+                if deleted_rows.contains(&row_id) {
+                    return None;
+                }
+                upsert_rows
+                    .get(&row_id)
+                    .map(|tuple| RowData {
+                        tuple: tuple.clone(),
+                        row_id,
+                    })
+                    .or_else(|| self.parent.get_row(table_id, row_id))
+            }
+        }
+    }
     fn resolve_table(&self, name: &str) -> Option<TableId> {
         for (&id, delta) in &self.tables {
             match delta {

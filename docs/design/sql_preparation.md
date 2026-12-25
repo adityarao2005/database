@@ -128,16 +128,25 @@ one batched storage write; DELETE first collects matching row IDs. DML returns
 an affected-row count, including zero for no matches. Provider constraints remain
 authoritative, and storage constraint errors map to `ConstraintViolation`.
 
-SELECT expands wildcards in stored column order, filters, evaluates projections
-and sort keys, sorts, and applies OFFSET/LIMIT. Default ordering is NULLS LAST
-for ascending and NULLS FIRST for descending. Bare output aliases can be used in
-ORDER BY. Results are fully materialized, then placed in a receiver sized to the
-result. No background runtime or producer task is required. Results can outlive
-the statement's transaction and remain readable while later statements run.
-All storage and expression errors are returned by execute before row delivery.
-Scans and results consume memory proportional to input/output size; LIMIT does
-not currently push down into scanning or evaluation. This executor is intended
-for the proof of concept, without bounded-memory streaming or query optimization.
+SELECT exposes ordered names and inferred types through `RowSet::columns()`, even
+for empty results and LIMIT 0. Aliases override names; wildcard/bare columns use
+catalog names, unnamed expressions use `exprN`, and null-only expressions use
+`DataType::Null`. Duplicate names are retained. WHERE/OFFSET/LIMIT on unordered
+queries operate incrementally, and LIMIT stops scanning early. Results without
+ORDER BY have no guaranteed order.
+
+ORDER BY uses bounded batches and two-way disk merging. Default ordering is NULLS
+LAST for ascending and NULLS FIRST for descending. Bare output aliases can be
+used in ORDER BY. Results are stored in temporary files and read one row at a
+time, without result-sized vectors/channels or a background runtime/producer.
+Files close and are removed on EOF, close, failure, or drop. Results can outlive
+their transaction/connection and remain readable while later statements run.
+Storage/expression errors occur during execute; later file-read errors are
+terminal stream errors. Delivery failures abort the originating explicit
+transaction if it has not completed; old results cannot poison new transactions.
+See [result delivery](./result_delivery.md) for bounds, alternatives, lifecycle,
+and failure tests. Temporary disk I/O is blocking; disk usage scales with result
+size, and a single oversized row can exceed the sort batch byte target.
 
 Each autocommit statement opens a storage transaction and commits before returning
 success. Any failure rolls it back before the session is reusable. Explicit

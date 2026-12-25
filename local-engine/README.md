@@ -18,9 +18,14 @@ See [supported SQL and preparation contracts](../docs/design/sql_preparation.md)
 `Client::new(LocalEngine::new(storage))` now executes the supported single-table
 SQL subset through connections and explicit transaction guards. Execution checks
 expression types, applies SQL NULL logic, assembles complete rows, and performs
-batched storage writes. SELECT results are materialized and returned through the
-public row receiver after successful execution (and commit in autocommit mode).
+batched storage writes. SELECT results expose ordered metadata through
+`RowSet::columns()`, even when empty. Rows are spooled to private temporary files
+and delivered one at a time after successful execution (and autocommit).
+ORDER BY uses bounded batches and external merging. Closing/dropping a result
+releases its file immediately; no runtime or blocked producer is retained.
 
 See [execution behavior and limits](../docs/design/sql_preparation.md#execution)
 and the [end-to-end in-memory tests](../in-memory-storage/tests/sql_execution.rs).
+The [result delivery design](../docs/design/result_delivery.md) specifies memory
+bounds, session reuse, cancellation, and delivery failures for #17 and #18.
 Joins, aggregates, index lookup by SQL name, and view expansion remain deferred.

@@ -6,6 +6,202 @@ use std::{
     task::{Context, Waker},
 };
 
+fn next_result(
+    rows: &mut engine::helpers::RowSet,
+) -> Option<Result<Vec<Value>, engine::helpers::errors::RowStreamError>> {
+    ready(std::future::poll_fn(|cx| {
+        std::pin::Pin::new(&mut *rows).poll_next(cx)
+    }))
+}
+use futures_core::Stream;
+
+#[test]
+fn test_limit_stops_scan_and_preserves_metadata_without_rows() {
+    let engine = engine(MockStorage {
+        scan_rows: 10000,
+        ..Default::default()
+    });
+    let mut handle = LocalConnectionHandle::new(&engine);
+    let ResultSet::Rows(mut rows) =
+        ready(handle.execute("SELECT id AS key FROM t LIMIT 1", &[])).unwrap()
+    else {
+        panic!("rows expected")
+    };
+    assert_eq!(engine.storage_manager.scanned.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        engine.storage_manager.scans_dropped.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(rows.columns()[0].name, "key");
+    assert_eq!(
+        next_result(&mut rows).unwrap().unwrap(),
+        vec![Value::Int(1)]
+    );
+    assert!(next_result(&mut rows).is_none());
+    let ResultSet::Rows(mut rows) = ready(handle.execute("SELECT id FROM t LIMIT 0", &[])).unwrap()
+    else {
+        panic!("rows expected")
+    };
+    assert_eq!(rows.columns().len(), 1);
+    assert!(next_result(&mut rows).is_none());
+    assert_eq!(engine.storage_manager.scanned.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_cancelled_spool_production_releases_scan_files_and_transaction() {
+    for (explicit, ordered) in [(false, false), (true, false), (false, true), (true, true)] {
+        crate::execution::created_paths();
+        let engine = engine(MockStorage {
+            scan_rows: 10000,
+            ..Default::default()
+        });
+        let mut handle = LocalConnectionHandle::new(&engine);
+        if explicit {
+            ready(handle.begin_transaction()).unwrap();
+        }
+        {
+            let sql = if ordered {
+                "SELECT id FROM t ORDER BY id DESC"
+            } else {
+                "SELECT id FROM t"
+            };
+            let mut future = Box::pin(handle.execute(sql, &[]));
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(engine.storage_manager.scanned.load(Ordering::SeqCst) <= 128);
+            if ordered {
+                assert!(
+                    future
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+        }
+        assert_eq!(
+            engine.storage_manager.scans_dropped.load(Ordering::SeqCst),
+            1
+        );
+        let paths = crate::execution::created_paths();
+        assert!(paths.len() >= if ordered { 2 } else { 1 });
+        assert!(paths.iter().all(|p| !p.exists()));
+        if explicit {
+            assert!(matches!(
+                handle.current_transaction,
+                TransactionState::Aborted(_)
+            ));
+            handle.rollback_transaction().unwrap();
+        } else {
+            assert!(matches!(handle.current_transaction, TransactionState::Idle));
+        }
+        assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn test_spool_write_and_mid_scan_failures_rollback_and_clean_files() {
+    for fail_write in [false, true] {
+        crate::execution::created_paths();
+        let engine = engine(MockStorage {
+            scan_rows: 3,
+            scan_error_after: (!fail_write).then_some(1),
+            ..Default::default()
+        });
+        let mut handle = LocalConnectionHandle::new(&engine);
+        if fail_write {
+            crate::execution::fail_next_write();
+        }
+        assert!(matches!(
+            ready(handle.execute("SELECT id FROM t", &[])),
+            Err(ExecutionError::Backend(_))
+        ));
+        assert!(
+            crate::execution::created_paths()
+                .iter()
+                .all(|p| !p.exists())
+        );
+        assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.storage_manager.scans_dropped.load(Ordering::SeqCst),
+            1
+        );
+        assert!(matches!(handle.current_transaction, TransactionState::Idle));
+    }
+}
+
+#[test]
+fn test_delivery_error_aborts_originating_transaction_and_is_terminal() {
+    for commit in [false, true] {
+        crate::execution::created_paths();
+        let engine = engine(MockStorage::default());
+        let mut handle = LocalConnectionHandle::new(&engine);
+        ready(handle.begin_transaction()).unwrap();
+        crate::execution::corrupt_next_result();
+        let ResultSet::Rows(mut rows) = ready(handle.execute("SELECT 1", &[])).unwrap() else {
+            panic!("rows expected")
+        };
+        assert!(next_result(&mut rows).unwrap().is_err());
+        assert!(next_result(&mut rows).is_none());
+        assert!(
+            crate::execution::created_paths()
+                .iter()
+                .all(|p| !p.exists())
+        );
+        if commit {
+            assert!(ready(handle.commit_transaction()).is_err());
+            assert!(matches!(handle.current_transaction, TransactionState::Idle));
+        } else {
+            assert!(ready(handle.execute("SELECT 2", &[])).is_err());
+            assert!(matches!(
+                handle.current_transaction,
+                TransactionState::Aborted(_)
+            ));
+            handle.rollback_transaction().unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_late_delivery_error_cannot_poison_later_transaction() {
+    let engine = engine(MockStorage::default());
+    let mut handle = LocalConnectionHandle::new(&engine);
+    ready(handle.begin_transaction()).unwrap();
+    crate::execution::corrupt_next_result();
+    let ResultSet::Rows(mut old_rows) = ready(handle.execute("SELECT 1", &[])).unwrap() else {
+        panic!("rows expected")
+    };
+    ready(handle.commit_transaction()).unwrap();
+    ready(handle.begin_transaction()).unwrap();
+    assert!(next_result(&mut old_rows).unwrap().is_err());
+    assert!(ready(handle.execute("SELECT 2", &[])).is_ok());
+    ready(handle.commit_transaction()).unwrap();
+}
+
+#[test]
+fn test_close_and_drop_result_remove_files_without_holding_session() {
+    for close in [false, true] {
+        crate::execution::created_paths();
+        let engine = engine(MockStorage::default());
+        let mut handle = LocalConnectionHandle::new(&engine);
+        let ResultSet::Rows(mut rows) = ready(handle.execute("SELECT 1", &[])).unwrap() else {
+            panic!("rows expected")
+        };
+        let paths = crate::execution::created_paths();
+        assert!(paths.iter().all(|p| p.exists()));
+        if close {
+            rows.close();
+        } else {
+            drop(rows);
+        }
+        assert!(paths.iter().all(|p| !p.exists()));
+        assert!(ready(handle.execute("SELECT 2", &[])).is_ok());
+    }
+}
+
 #[test]
 fn test_cancelled_scan_rolls_back_autocommit_and_aborts_explicit_transaction() {
     for explicit in [false, true] {

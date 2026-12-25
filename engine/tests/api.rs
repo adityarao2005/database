@@ -125,7 +125,14 @@ impl Executable for MockHandle<'_> {
                 for value in values {
                     sender.try_send(Ok(vec![Value::Int(*value)])).unwrap();
                 }
-                Ok(ResultSet::Rows(rows))
+                Ok(ResultSet::Rows(engine::helpers::RowSet::new(
+                    vec![engine::helpers::Column {
+                        name: "value".into(),
+                        data_type: engine::helpers::DataType::Int,
+                    }]
+                    .into(),
+                    rows,
+                )))
             }
             "CREATE" if params.is_empty() => Ok(ResultSet::DDLSuccess),
             _ => Err(ExecutionError::InvalidQuery(query.into())),

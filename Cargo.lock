@@ -243,7 +243,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "engine",
- "futures-channel",
  "futures-core",
  "sqlparser",
 ]

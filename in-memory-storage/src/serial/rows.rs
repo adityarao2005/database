@@ -25,10 +25,14 @@ impl RowRead<SerialStorageManager> for SerialTransaction {
             .get_table_columns(id)
             .ok_or_else(|| StorageError::NotFound(format!("table {id}")))?;
 
-        let rows = self
+        let last = self
             .head
-            .get_table_data(id)
+            .last_row_id(id)
             .ok_or_else(|| StorageError::NotFound(format!("table {id}")))?;
+        let snapshot = self.head.clone();
+        // IDs are monotonically allocated. Deleted IDs are skipped without
+        // materializing a tuple vector or an ID list for the full table.
+        let rows = (1..=last).filter_map(move |row_id| snapshot.get_row(id, row_id));
 
         let col_arc: Arc<[ColumnDefinition<SerialStorageManager>]> = cols
             .into_iter()

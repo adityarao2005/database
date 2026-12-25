@@ -36,6 +36,10 @@ struct MockStorage {
     commit: Outcome,
     rollback: Outcome,
     scan: Outcome,
+    scan_rows: usize,
+    scan_error_after: Option<usize>,
+    scanned: Arc<AtomicUsize>,
+    scans_dropped: Arc<AtomicUsize>,
     begins: AtomicUsize,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
@@ -44,6 +48,10 @@ struct MockTx {
     commit: Outcome,
     rollback: Outcome,
     scan: Outcome,
+    scan_rows: usize,
+    scan_error_after: Option<usize>,
+    scanned: Arc<AtomicUsize>,
+    scans_dropped: Arc<AtomicUsize>,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
 }
@@ -70,6 +78,10 @@ impl StorageManager for MockStorage {
             commit: self.commit,
             rollback: self.rollback,
             scan: self.scan,
+            scan_rows: self.scan_rows,
+            scan_error_after: self.scan_error_after,
+            scanned: self.scanned.clone(),
+            scans_dropped: self.scans_dropped.clone(),
             commits: self.commits.clone(),
             rollbacks: self.rollbacks.clone(),
         })
@@ -178,7 +190,13 @@ impl RowRead<MockStorage> for MockTx {
         match self.scan {
             Outcome::Pending => pending().await,
             Outcome::Error => Err(StorageError::Unusable("injected scan failure".into())),
-            Outcome::Success => Ok(Box::pin(EmptyRows)),
+            Outcome::Success => Ok(Box::pin(TestRows {
+                rows: self.scan_rows,
+                error_after: self.scan_error_after,
+                position: 0,
+                scanned: self.scanned.clone(),
+                dropped: self.scans_dropped.clone(),
+            })),
         }
     }
     async fn lookup(
@@ -190,11 +208,40 @@ impl RowRead<MockStorage> for MockTx {
     }
 }
 
-struct EmptyRows;
-impl futures_core::Stream for EmptyRows {
+struct TestRows {
+    rows: usize,
+    error_after: Option<usize>,
+    position: usize,
+    scanned: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+impl Drop for TestRows {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl futures_core::Stream for TestRows {
     type Item = Result<crate::storage::rows::Row<MockStorage>, StorageError>;
-    fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(None)
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        self.scanned.fetch_add(1, Ordering::SeqCst);
+        if self.error_after == Some(self.position) {
+            self.error_after = None;
+            return Poll::Ready(Some(Err(StorageError::Unusable(
+                "injected row failure".into(),
+            ))));
+        }
+        if self.position == self.rows {
+            return Poll::Ready(None);
+        }
+        self.position += 1;
+        Poll::Ready(Some(Ok(crate::storage::rows::Row {
+            columns: Arc::new([]),
+            values: vec![Value::Int(self.position as i64)],
+            row_id: (),
+        })))
     }
 }
 

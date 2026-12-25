@@ -263,42 +263,34 @@ the current Rust API and its remaining gaps.
 
 - `StorageManager: Sized + Send + Sync` provides associated `TableId`, `ColumnId`,
   `ConstraintId`, `IndexId`, `ViewId`, and `RowId` types, plus a concrete
-  `Tx: Transaction<Self> + Send`. `begin_transaction()` returns
-  `Result<Self::Tx, TransactionError>`. It currently has no manager receiver;
-  binding transactions to a particular manager instance remains to be addressed.
-- The connection scaffold retains its storage transaction in an explicit state:
-  idle, active, completing, or unusable. While completing, an internal oneshot
-  receiver remains in the connection across cancelled waits. It is separate from
-  the public `Completion` observer; completion work must eventually notify both.
-  The scaffold conservatively makes the connection unusable after a completion
-  error, failed startup, or cancelled startup. Provider guarantees may later allow
-  reuse after known clean failures. Tracking aborted explicit transactions and
-  implementing commit, rollback, close, and execution remain future work.
-  Internal `commit(self)` and `rollback(self)` consume the transaction; backend-owned
-  completion and cleanup guarantees still apply when a caller cancels a wait.
+  `Tx: Transaction<Self> + Send + Sync`. IDs are cloneable, Send and Sync.
+  `begin_transaction(&self)` returns `Result<Self::Tx, TransactionError>`.
+- The connection retains its storage transaction as idle, active, aborted, or
+  unusable. Errors abort explicit transactions; autocommit failures roll back.
+  Commit/rollback consume the storage transaction. Completion errors or cancelled
+  startup/commit make the session unusable. A known failed startup without a live
+  transaction restores idle. Providers own cancellation-safe resource cleanup.
 - `Row<SM>` contains shared ordered column definitions, a `Vec<Value>`, and the
-  provider's `RowId`. `RowStream<SM>` is a bounded channel receiver yielding
-  `Result<Row<SM>, RowStreamError>`. Producers validate rows and end delivery after
-  an error; the receiver does not enforce these rules. Receiver ownership alone
-  does not define cursor lifetime, transaction borrowing, or cancellation behavior.
-- `insert(table_id, values)` returns `Result<SM::RowId, TransactionError>`;
-  `update(table_id, row_id, values)` and `delete(table_id, row_id)` return
-  `Result<(), TransactionError>`. Inserts and updates receive complete ordered
-  rows after the engine evaluates assignments and defaults. A missing target row
-  is an error for update or delete. A SQL mutation matching zero rows succeeds
-  without issuing per-row mutations.
-- Metadata reads currently return `Option` or a dependency vector, while creation
-  and view replacement return bare IDs. These signatures still need a way to
-  report provider failures. `get_column` includes the owning table ID.
+  provider's `RowId`. `RowStream<SM>` is a pinned, owned Send stream yielding
+  `Result<Row<SM>, StorageError>`. The executor validates rows. SELECT consumes
+  scans incrementally and spools output; public RowSet delivery owns no storage
+  cursor or transaction. See [result delivery](./result_delivery.md).
+- Row writes are batched: insert returns assigned row IDs, update accepts row
+  ID/complete-tuple pairs, and delete accepts row IDs. All return StorageError
+  on failure. A SQL mutation matching zero rows succeeds without a write call.
+- Metadata reads return `Result<Option<_>, StorageError>` or a fallible dependency
+  vector. Creation and view replacement are fallible. `get_column` includes the
+  owning table ID.
 - Definition structs are preliminary: tables currently embed index definitions,
-  columns omit defaults, constraints have IDs but no definition type, and views
+  columns omit defaults, constraints have IDs and key/check definitions, and views
   store SQL text. The richer definitions below remain intended catalog contracts.
-  Creation inputs, explicit alterations, index ranges, and fallible view
-  replacement preserving identity still need their final Rust types.
+  Creation inputs, rename alterations, index searches, and fallible view
+  replacement preserving identity have concrete Rust types; broader SQL support
+  remains deferred.
 
 The query module provides syntax lowering and transaction-visible DQL/DML name
 validation. The connection executes the supported single-table subset using
-typed expressions, scans, batched mutations, and materialized SELECT results;
+typed expressions, incremental scans, batched mutations, and disk-spooled SELECT results;
 see [SQL preparation and execution](./sql_preparation.md) for its APIs and limits.
 Catalog lookup and basic DDL use the active storage transaction. Logical
 optimization, index planning, joins, aggregates, and view expansion remain deferred.

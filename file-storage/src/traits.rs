@@ -22,12 +22,18 @@ fn column(c: &Column) -> ColumnDefinition<FileStorageManager> {
         },
     }
 }
-fn definition(table: &Table) -> TableDefinition<FileStorageManager> {
+fn definition(table: &Table, catalog: &Catalog) -> TableDefinition<FileStorageManager> {
     TableDefinition {
         id: table.id,
         name: table.name.clone(),
         columns: table.columns.iter().map(column).collect::<Vec<_>>().into(),
-        indexes: Arc::new([]),
+        indexes: catalog
+            .indexes
+            .values()
+            .filter(|index| index.table_id == table.id)
+            .map(|index| index.definition())
+            .collect::<Vec<_>>()
+            .into(),
         constraints: table
             .keys
             .iter()
@@ -68,7 +74,11 @@ impl CatalogRead<FileStorageManager> for FileTransaction {
         id: u64,
     ) -> Result<Option<TableDefinition<FileStorageManager>>, StorageError> {
         self.healthy()?;
-        Ok(self.catalog.tables.get(&id).map(definition))
+        Ok(self
+            .catalog
+            .tables
+            .get(&id)
+            .map(|table| definition(table, &self.catalog)))
     }
     async fn get_column(
         &self,
@@ -83,12 +93,25 @@ impl CatalogRead<FileStorageManager> for FileTransaction {
             .and_then(|t| t.columns.iter().find(|c| c.id == id))
             .map(column))
     }
+    async fn resolve_index(&self, name: &str) -> Result<Option<u64>, StorageError> {
+        self.healthy()?;
+        Ok(self
+            .catalog
+            .indexes
+            .values()
+            .find(|index| index.name == name)
+            .map(|index| index.id))
+    }
     async fn get_index(
         &self,
-        _: u64,
+        id: u64,
     ) -> Result<Option<IndexDefinition<FileStorageManager>>, StorageError> {
         self.healthy()?;
-        Ok(None)
+        Ok(self
+            .catalog
+            .indexes
+            .get(&id)
+            .map(|index| index.definition()))
     }
     async fn get_view(
         &self,
@@ -102,22 +125,37 @@ impl CatalogRead<FileStorageManager> for FileTransaction {
         id: CatalogObjectId<FileStorageManager>,
     ) -> Result<Vec<CatalogObjectId<FileStorageManager>>, StorageError> {
         self.healthy()?;
+        let mut dependents = Vec::new();
         let exists = match id {
             CatalogObjectId::Table(id) => self.catalog.tables.contains_key(&id),
-            CatalogObjectId::Column(table, id) => self
-                .catalog
-                .tables
-                .get(&table)
-                .is_some_and(|t| t.columns.iter().any(|c| c.id == id)),
+            CatalogObjectId::Column(table_id, id) => {
+                let table = self.table(table_id)?;
+                if !table.columns.iter().any(|c| c.id == id) {
+                    return Err(StorageError::NotFound("catalog column".into()));
+                }
+                for key in table.keys.iter().filter(|key| key.columns.contains(&id)) {
+                    dependents.push(CatalogObjectId::Constraint(table_id, key.id));
+                }
+                for index in self
+                    .catalog
+                    .indexes
+                    .values()
+                    .filter(|index| index.table_id == table_id && index.columns.contains(&id))
+                {
+                    dependents.push(CatalogObjectId::Index(index.id));
+                }
+                true
+            }
             CatalogObjectId::Constraint(table, id) => self
                 .catalog
                 .tables
                 .get(&table)
                 .is_some_and(|t| t.keys.iter().any(|c| c.id == id)),
+            CatalogObjectId::Index(id) => self.catalog.indexes.contains_key(&id),
             _ => false,
         };
         if exists {
-            Ok(vec![])
+            Ok(dependents)
         } else {
             Err(StorageError::NotFound("catalog object".into()))
         }
@@ -264,19 +302,53 @@ impl SchemaWrite<FileStorageManager> for FileTransaction {
     async fn drop_table(&mut self, id: u64) -> Result<(), StorageError> {
         self.table(id)?;
         self.catalog.tables.remove(&id);
+        self.catalog.indexes.retain(|_, index| index.table_id != id);
         self.dirty = true;
         Ok(())
     }
     async fn create_index(
         &mut self,
-        _: CreateIndex<FileStorageManager>,
+        request: CreateIndex<FileStorageManager>,
     ) -> Result<u64, StorageError> {
         self.healthy()?;
-        Err(unsupported())
+        if self
+            .catalog
+            .indexes
+            .values()
+            .any(|index| index.name == request.name)
+        {
+            return Err(StorageError::AlreadyExists(request.name));
+        }
+        let table = self.table(request.table_id)?;
+        let id = next(self.catalog.last_index)?;
+        let mut index = local_engine::storage::index::OrderedIndex::new(
+            id,
+            request,
+            &table
+                .columns
+                .iter()
+                .map(|c| (c.id, c.data_type.clone()))
+                .collect::<Vec<_>>(),
+        )?;
+        index.rebuild(
+            table
+                .rows
+                .iter()
+                .map(|(&id, &blob)| self.read_row(blob).map(|row| (id, row))),
+        )?;
+        self.catalog.indexes.insert(id, index);
+        self.catalog.last_index = id;
+        self.dirty = true;
+        Ok(id)
     }
-    async fn drop_index(&mut self, _: u64) -> Result<(), StorageError> {
+    async fn drop_index(&mut self, id: u64) -> Result<(), StorageError> {
         self.healthy()?;
-        Err(unsupported())
+        self.catalog
+            .indexes
+            .remove(&id)
+            .ok_or_else(|| StorageError::NotFound(format!("index {id}")))?;
+        self.dirty = true;
+        Ok(())
     }
     async fn create_view(&mut self, _: CreateView) -> Result<u64, StorageError> {
         self.healthy()?;
@@ -319,11 +391,47 @@ impl RowRead<FileStorageManager> for FileTransaction {
     }
     async fn lookup(
         &self,
-        _: u64,
-        _: IndexSearch,
+        id: u64,
+        search: IndexSearch,
     ) -> Result<RowStream<FileStorageManager>, StorageError> {
         self.healthy()?;
-        Err(unsupported())
+        let index = self
+            .catalog
+            .indexes
+            .get(&id)
+            .ok_or_else(|| StorageError::NotFound(format!("index {id}")))?;
+        let ids = index.lookup(search)?;
+        let table = self.table(index.table_id)?;
+        let columns = definition(table, &self.catalog).columns;
+        let mut rows = ids
+            .into_iter()
+            .map(|id| {
+                table
+                    .rows
+                    .get(&id)
+                    .copied()
+                    .map(|blob| (id, blob))
+                    .ok_or_else(|| StorageError::Unusable("index refers to missing row".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter();
+        let pool = self.pool.clone();
+        let mut finished = false;
+        Ok(Box::pin(stream::iter(std::iter::from_fn(move || {
+            if finished {
+                return None;
+            }
+            let (row_id, blob) = rows.next()?;
+            let result = with_pool(&pool, |pool| codec::decode_row(&pool.read(blob, ROW)?));
+            if result.is_err() {
+                finished = true;
+            }
+            Some(result.map(|values| Row {
+                columns: columns.clone(),
+                values,
+                row_id,
+            }))
+        }))))
     }
 }
 

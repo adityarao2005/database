@@ -2,10 +2,10 @@
 
 This design covers #24 and the implementation/tests in #25 and #26. The file
 provider implements the existing storage traits directly; it does not wrap the
-in-memory provider or load all row values on open. SQL parsing remains in the
+in-memory provider or retain unindexed row payloads in memory. SQL parsing remains in the
 local engine. The first version supports tables, renames, batched row CRUD,
-NOT NULL, primary keys and unique constraints. Indexes, views, foreign keys and
-checks return explicit unsupported-operation errors, matching the memory MVP.
+NOT NULL, primary keys, unique constraints and user-visible indexes. Views,
+foreign keys and checks return explicit unsupported-operation errors.
 
 ## Pages, catalog and cache
 
@@ -18,8 +18,11 @@ decoders validate lengths/counts before allocation and reject trailing bytes,
 bad tags, broken chains, inconsistent IDs and unsupported versions.
 
 The catalog persists stable IDs, names, ordered column types/nullability, key
-constraints, allocation counters and row-ID-to-blob references. Catalog metadata
-and the row directory reside in memory; row payloads are fetched through the page
+constraints, index definitions, allocation counters and row-ID-to-blob references.
+An optional tagged index extension follows the original version-1 catalog;
+existing files without it open with no indexes and receive it on their next
+write commit. Older readers reject extended catalogs rather than ignore indexes.
+Catalog metadata and the row directory reside in memory; row payloads are fetched through the page
 cache. This is not a bounded-memory B-tree catalog. Dropping/recreating an object
 does not reuse its logical ID. Row IDs remain stable during updates and renames.
 Key validation uses workspace proportional to the number of keys/rows; mutation
@@ -37,8 +40,9 @@ each pin before fetching the next, so a one-frame cache remains usable.
 
 One async mutex serializes transactions from a manager. A transaction owns a
 private catalog copy; mutations append immutable row pages and update only that
-copy. Each storage operation validates a candidate before installing its metadata,
-so recoverable errors leave earlier pending work intact. Constraints validate
+copy. Each storage operation validates a candidate and rebuilds affected index
+entries before installing its metadata, so recoverable errors leave earlier
+pending work intact. Constraints validate
 the resulting table, including duplicates within a batch.
 
 Commit appends a new catalog chain, flushes dirty pages, calls sync_all, writes
@@ -64,18 +68,43 @@ Separate processes and separate managers cannot open the same file concurrently;
 connections share one manager. Aliases to the same underlying file are protected
 by the OS lock rather than a path-string registry.
 
-Both root pages must validate; the greatest generation selects the current
-catalog. Corruption is rejected rather than silently falling back to an older
-commit. Clean successful commit/reopen preserves data, assuming sync_all and the
-filesystem honor their contracts. Directory-entry durability on newly created
-files is not promised. A crash or I/O failure during publication may require
-recovery or cause open to reject the file. There is no WAL, recovery replay,
-cross-process reader concurrency, encryption or tamper-protection claim.
+Opening validates both roots independently and selects the highest valid
+generation. Adjacent valid roots must have consistent generations; generation
+parity must match its slot (except the two initial generation-zero roots). A root
+with a torn header/checksum or short read may be ignored when the other root is
+valid. A checksum-valid unsupported version is rejected. If neither root is
+valid, opening fails without modifying the file. After selecting a valid root,
+all referenced catalog and row chains must validate: corrupt published data is
+an error, not a reason to silently roll back to an older catalog.
+
+This provides crash recovery through shadow paging rather than WAL replay.
+Before publication, the prior root still references immutable, previously synced
+pages. New data/catalog pages are synced before the alternate root is written;
+the root is synced before commit reports success. An interrupted root write can
+therefore recover the prior commit; a complete root can expose the new commit.
+A commit with lost confirmation may have persisted and must not be blindly
+retried. Failed I/O poisons the live manager even if reopening can recover it.
+
+A crash during append can leave a partial orphan tail. Opening does not rewrite
+or truncate it: future allocation starts at the next page boundary, while a
+partial page referenced by the selected root still fails validation. Subsequent
+commits overwrite the alternate root and continue normal generation allocation.
+Successful creation syncs the parent directory on Unix so the directory entry is
+durable too; directory-entry durability on other platforms is not guaranteed.
+A crash before initial creation publishes any valid root leaves an invalid file
+that must be handled explicitly, never silently reinitialized by `open`.
+
+The recovery model assumes immutable previously synced pages survive and the
+filesystem honors `sync_all` ordering. Checksums detect damage; recovery does not
+repair arbitrary corruption of both roots or published data. Random corruption
+of one root is indistinguishable from a torn publication and may select the
+other generation. There is no cross-process reader concurrency, encryption or
+tamper-protection claim.
 
 An atomic-rename snapshot format would be simpler, but rewrites every row and
 does not exercise a real page cache. In-place dirty-page updates require WAL or
 undo before eviction. Append-only copy-on-write pages give this MVP safe logical
-rollback and a real bounded cache without pretending to implement full recovery.
+rollback and a real bounded cache with recovery confined to the stated crash model.
 
 ## Validation and release
 
@@ -87,4 +116,27 @@ conflicting-open tests. Reject bad versions, headers, payload checksums, truncat
 files and bad catalog references without changing the source file. Inject commit
 failures before/after root publication; verify poisoning and no false success.
 Run workspace build/test/fmt/clippy, explain existing diagnostics, and ship an
-embedded create/write/read/reopen example. Full crash recovery remains #30.
+embedded create/write/read/reopen example.
+
+Subprocess tests exit without destructors before publication, during partial
+page/root writes, after the root write and after its sync, then reopen and commit
+again. These test process interruption and injected torn writes, not physical
+power loss or every filesystem/device failure.
+
+## Secondary indexes
+
+Index definitions persist with the catalog. Ordered B-tree entries live in
+memory and are rebuilt from validated rows on open; they are not persisted as
+B-tree pages. The same utility serves the memory backend. Creation validates
+existing rows and unique keys before installing the index. Row operations build
+replacement entries privately and install them with the candidate row directory.
+A failed mutation keeps previous pending rows and entries intact. Dropping a
+table removes its indexes; renames preserve bindings through stable IDs.
+
+Exact and ordered prefix/range lookups fetch only matching row blobs. Both SQL
+and physical lookup tests cover composite keys, bounds, snapshot cursors and
+rollback. A page-read comparison verifies that SQL index selection avoids a
+full row scan. Index entries, matching row-ID lists, mutation/rebuild workspace
+and catalog metadata scale with database/query size; only page-cache frames and
+local result/sort batches have hard bounds. Incremental index maintenance,
+on-disk B-tree pages and compaction/reclamation remain future work.

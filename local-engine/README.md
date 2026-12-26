@@ -28,4 +28,8 @@ See [execution behavior and limits](../docs/design/sql_preparation.md#execution)
 and the [end-to-end in-memory tests](../in-memory-storage/tests/sql_execution.rs).
 The [result delivery design](../docs/design/result_delivery.md) specifies memory
 bounds, session reuse, cancellation, and delivery failures for #17 and #18.
-Joins, aggregates, index lookup by SQL name, and view expansion remain deferred.
+CREATE TABLE supports PRIMARY KEY and UNIQUE, including named/composite keys.
+CREATE [UNIQUE] INDEX and DROP INDEX resolve database-wide index names. SELECT can
+use exact, equality-prefix and range lookups and rechecks the full predicate.
+Both backends publish row and index snapshots together. Joins, aggregates,
+cost-based optimization and view expansion remain deferred.

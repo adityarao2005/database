@@ -2,6 +2,15 @@
 
 Motivation behind this is to apply concepts learned in SFWRENG 3DB3 Databases course into building a real database. I've chosen Rust as its super fast and memory safe and Databases need to be fast and memory safe.
 
+## Current features
+
+The local engine supports single-table SELECT/INSERT/UPDATE/DELETE, transactional
+table DDL, primary/unique keys and user-visible indexes over memory or paged file
+storage. SELECT results use bounded temporary-file spooling; file storage recovers
+interrupted commits through copy-on-write pages and alternating commit roots.
+See the [SQL subset](./docs/design/sql_preparation.md) and
+[storage limits](./docs/design/file_storage.md).
+
 ## Design Docs
 
 You may find design docs in [here](./docs/design/README.md)

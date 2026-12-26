@@ -1,156 +1,101 @@
-# Planned Database Usage
+# Database usage
 
-These examples illustrate the proposed API; the engine crate is currently a
-scaffold and does not implement it yet. Types, constructors, and stream methods
-below are illustrative. See the [design](../design/README.md) for ownership and
-execution semantics.
+The local engine executes a single-table SQL subset over serial memory or paged
+file storage. The shared client, transaction and result APIs are implemented.
+See [supported SQL](../design/sql_preparation.md) for syntax and limitations.
 
-## Embedded into Application
+## Embedded application
 
-`Client<E: Engine>` is the application-facing interface. The engine is configured
-at construction and creates backend-specific connection handles through its
-argument-free `connect()` method. The client wraps each handle in a public
-`Connection<'engine, H>`. For a local engine, `H` is `LocalConnectionHandle`, not
-`LocalEngine`. Backend selection uses compile-time dispatch. Connections borrow their creating
-engine and cannot outlive the client that owns it. `Engine::connect` returns the
-connection wrapper directly; a backend implements `Handle<'engine>` and constructs
-the wrapper with `Connection::new(handle, self)`.
+Configure storage when constructing the engine. `create` requires a new file;
+use `open` for an existing database. The default file cache holds 64 pages.
+For volatile storage, replace the file provider with
+`in_memory_storage::serial::SerialStorageManager::new()`.
 
-See `engine/tests/api.rs` for a runnable mock backend using the current API. The
-examples below still illustrate planned streaming and explicit-close refinements.
+The following operations run inside an async function with a fallible return:
 
 ```rust,ignore
-let client = Client::new(LocalEngine::open("./db").await?);
+use engine::{Client, connection::Executable, helpers::{ResultSet, Value}};
+use file_storage::FileStorageManager;
+use futures::StreamExt;
+use local_engine::LocalEngine;
+
+let client = Client::new(LocalEngine::new(FileStorageManager::create("my.db")?));
 let mut conn = client.connect().await?;
+conn.execute(
+    "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(80) UNIQUE)",
+    &[],
+).await?;
+conn.execute("CREATE INDEX users_id ON users(id)", &[]).await?;
+conn.execute(
+    "INSERT INTO users VALUES (?, ?)",
+    &[Value::Int(42), Value::String("Ada".into())],
+).await?;
 
-// Execute parameterized SQL in autocommit mode; preparation is internal.
-{
-    let result = conn.execute(
-        "SELECT name FROM users WHERE id = ?",
-        &[Value::from(42)],
-    ).await?;
-
-    if let ExecutionResult::Rows(mut rows) = result {
-        // Column names and SQL types are available even if no rows are returned.
-        for column in rows.columns() {
-            println!("{}: {:?}", column.name, column.sql_type);
-        }
-        // Each item is fallible; no total row count is promised upfront.
-        while let Some(row) = rows.next().await {
-            let tuple = row?;
-            println!("{tuple:?}");
-        }
+if let ResultSet::Rows(mut rows) = conn.execute(
+    "SELECT name FROM users WHERE id = $1", &[Value::Int(42)],
+).await? {
+    // Metadata is available even for an empty result.
+    for column in rows.columns() {
+        println!("{}: {:?}", column.name, column.data_type);
     }
-} // Release the result's borrow before using conn again.
-
-async fn do_work<H: ConnectionHandle>(
-    tx: &mut Transaction<'_, H>,
-) -> Result<(), Error> {
-    let result = tx.execute(
-        "UPDATE users SET name = ? WHERE id = ?",
-        &[Value::from("Aditya Rao"), Value::from(42)],
-    ).await?;
-    if let ExecutionResult::Command(CommandResult::RowsAffected(count)) = result {
-        println!("Updated {count} rows");
+    while let Some(row) = rows.next().await {
+        println!("{:?}", row?);
     }
-    Ok(())
 }
 
 let mut tx = conn.begin_transaction().await?;
-match do_work(&mut tx).await {
-    Ok(()) => tx.commit().await?,
-    Err(error) => {
-        tx.rollback().await?;
-        return Err(error);
-    }
-}
-
-// Commit/rollback consumes the transaction and releases the connection borrow.
-{
-    let result = conn.execute("CREATE TABLE notes (id INT)", &[]).await?;
-    if let ExecutionResult::Command(CommandResult::DdlSuccess) = result {
-        println!("Table created");
-    }
-}
-conn.close().await?;
+tx.execute("UPDATE users SET name = ? WHERE id = ?",
+    &[Value::String("Ada Lovelace".into()), Value::Int(42)],
+).await?;
+tx.commit().await?; // rollback().await also consumes the guard.
+drop(conn);
+drop(client); // Releases the file lock after all storage handles/cursors drop.
 ```
 
-`ConnectionHandle` is the internal backend abstraction; the generic helper above
-illustrates the type relationship rather than a finalized public trait bound.
-A helper specialized to the local backend can instead accept
-`&mut Transaction<'_, LocalConnectionHandle>`.
+Execution returns `ResultSet::Rows(RowSet)`,
+`ResultSet::DMLSuccess { affected_rows }`, or `ResultSet::DDLSuccess`.
+Rows are owned snapshots spooled to temporary files. They do not borrow their
+session, and may outlive their connection or originating transaction. Autocommit
+finishes before returning a result. `RowSet::close()` or dropping it releases its
+temporary file; a delivery failure cannot undo a completed commit.
 
-`execute` accepts `&str` and `&[Value]`. `Value` represents supported SQL scalar
-types, including NULL. Each `?` binds one value in source order; values are never
-interpolated into SQL. An explicit `prepare` method is omitted initially; reusable
-statement handles or internal caching can be added later.
+A transaction exclusively borrows its connection. Any SQL statement error leaves
+an explicit transaction aborted and requiring rollback; dropping an unfinished
+guard requests rollback. Autocommit failures roll back before session reuse.
+Connections release resources on drop; there is no explicit fallible close API.
 
-A transaction exclusively borrows its connection. Its row streams also borrow the
-transaction, so consume or drop each stream before committing or rolling back.
-Dropping an unfinished transaction arranges rollback before session reuse; async
-cleanup is the backend's responsibility. Autocommit row streams commit on
-successful completion; abandoned streams require backend cleanup before reuse.
-Execution and streaming errors are propagated as Rust `Result` errors.
+Parameters remain separate from SQL. Use either `?` in source order or contiguous
+numbered `$1`, `$2`, ... parameters, which may repeat. Styles cannot mix. Scalar
+values use `Value`, including `Value::Null`. Values cannot stand in for identifiers.
 
-Explicit `close(self)` consumes a connection and allows cleanup errors to be
-reported. Dropping a connection also releases resources and arranges cleanup;
-it does not implicitly commit an unfinished explicit transaction.
+For a runnable create/write/read/rollback/reopen example, use a new path:
 
-## Standalone
-
-The planned standalone server embeds the local engine and exposes it over a
-network protocol. It creates a local connection for each connected client session.
-A future command might look like:
-
-```bash
-database start
+```sh
+cargo run -p file-storage --example embedded -- /tmp/my-new-database.db
 ```
 
-There is currently no application binary implementing this command.
+See [file storage](../../file-storage/README.md) for locking, recovery and memory
+limits. The example leaves the database file at the supplied path.
 
-## External Client
+## Standalone and remote execution
 
-```rust,ignore
-let client = Client::new(RemoteEngine::new("grpc://localhost:8080"));
-let mut conn = client.connect().await?; // Connection<RemoteConnectionHandle>
-{
-    let result = conn.execute(
-        "SELECT * FROM users WHERE id = ?",
-        &[Value::from(42)],
-    ).await?;
-    if let ExecutionResult::Rows(mut rows) = result {
-        while let Some(row) = rows.next().await {
-            println!("{:?}", row?);
-        }
-    }
-}
-conn.close().await?;
-```
-
-The remote handle owns a network session. SQL and separately encoded parameters
-are sent to the server, whose local connection performs preparation and execution.
-Transaction state belongs to that session. Local and remote connections expose
-the same wrapper API; the URL and transport API are illustrative.
+There is no standalone server binary or network protocol implementation yet.
+`remote-engine` remains a scaffold. The intended architecture is described in the
+[design overview](../design/README.md).
 
 ## Implementing a storage provider
 
-The current provider interface lives in `local_engine::storage`. See the
-[current storage API](../design/storage_api.md) for its capability traits and
-creation sequence. Inputs use `schema::{CreateTable, CreateIndex, CreateView}`;
-assigned IDs appear in returned metadata. Renames use `TableAlteration`.
-Catalog lookups return `Result<Option<_>, StorageError>` and row streams yield
-storage errors independently of public query execution errors. Providers validate
-`rows::IndexSearch` against `schema::IndexAccess` and return explicit unsupported
-errors rather than silently changing a lookup into a scan. Both serial memory
-and paged file providers implement these interfaces. For working file-backed SQL,
-see the [embedded example](../../file-storage/examples/embedded.rs) and
-[file storage usage](../../file-storage/README.md).
+The provider interface is `local_engine::storage`, split into catalog reads,
+schema writes, row reads/writes and transactions. See the
+[storage API](../design/storage_api.md). Creation inputs receive stable IDs from
+storage; catalog lookups return `Result<Option<_>, StorageError>`.
+`CatalogRead::resolve_index` resolves the database-wide index namespace, while
+`get_index` reads its metadata. Physical lookups validate `IndexSearch` against
+`IndexAccess`, returning explicit errors for unsupported requests.
 
-Recoverable operation errors must leave a provider transaction unchanged and
-usable. Fatal errors require aborted-transaction cleanup or connection invalidation;
-`StorageError::aborts_transaction()` identifies fatal errors (`Conflict` and
-`Unusable`). Local execution applies transaction-abort/cleanup transitions. SQL statements spanning
-multiple operations need transaction rollback on failure until statement recovery
-exists. See the [transaction and expression decisions](../design/storage_api.md)
-for intended guarantees and known implementation gaps. Defaults/check expressions
-are deferred, and view SQL fields currently describe stored definitions only.
+Recoverable storage errors leave prior transaction work intact. Fatal `Conflict`
+and `Unusable` errors require transaction cleanup. A SQL statement spanning
+multiple storage operations relies on transaction rollback on failure. Providers
+must maintain indexes during every row mutation and preserve key enforcement
+when an independent user-visible index is dropped. Defaults, checks, foreign keys
+and executable view definitions remain deferred in both bundled providers.

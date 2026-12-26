@@ -163,16 +163,27 @@ and foreign keys; they may also choose physical organization around a primary
 key. The API does not require an exposed primary-key index or any particular
 algorithm. Internal enforcement structures are not user-droppable schema indexes.
 
+Both providers maintain ordered in-memory index entries, derived from their row
+snapshot, using the optional `storage::index::OrderedIndex` utility. Exact and
+ordered access are supported. `CatalogRead::resolve_index` resolves names in a
+separate database-wide index namespace. Index IDs are monotonic across committed
+drops and recreations. Definitions, entries and row mutations publish together;
+a failed unique-index build or batch mutation leaves earlier pending work intact.
+The file backend persists definitions in a backward-readable catalog extension
+and rebuilds entries when opening. Index memory and rebuild workspace scale with
+indexed data; these are not on-disk B-tree pages. Mutation currently rebuilds
+indexes on the affected table, so incremental maintenance remains future work.
+
 ## Defaults, checks, and views
 
-Defaults and check constraints are deferred until SQL preparation introduces
-engine-owned expression types with defined binding, typing, and SQL NULL
-semantics. A default produces a value; a check evaluates a row expression.
+Defaults and check constraints remain deferred. SQL execution now has
+engine-owned expressions with binding, typing and SQL NULL semantics, but
+persisted defaults and provider-evaluated checks need their own stable contract. A default produces a value; a check evaluates a row expression.
 Defaults are not represented by `ColumnSpec`. `ConstraintKind::Check` currently
 contains a string as a TODO placeholder; it has no executable semantics. Providers
 must reject it with `UnsupportedOperation` until the evaluation contract exists.
 
-The planned boundary is SQL text to sqlparser syntax AST to engine-owned prepared
+The implemented boundary is SQL text to sqlparser syntax AST to engine-owned prepared
 expressions and queries. Upstream AST types stay inside preparation and never
 appear in storage or protocol contracts. An engine-owned expression type does
 not inherently require sqlparser, but developing both together can guide its
@@ -189,16 +200,16 @@ and persisted binding semantics remain future work. Providers may reject view
 operations with `UnsupportedOperation` until supported.
 
 Referential actions other than NO ACTION, deferrability, defaults, checks, and
-statement-level recovery remain outside the current interface. No storage backend
-or SQL execution is implemented by these contracts.
+statement-level recovery remain outside the current interface. Both local storage
+backends implement these contracts; local-engine supplies SQL preparation and execution.
 
 ## Verification and follow-up
 
 Existing tests cover transaction completion, cancellation, error propagation,
 invalid state calls, aborted rollback success/failure, every storage error's
 classification/diagnostics, and lookup shape/capability validation using mocks.
-They do not verify provider durability, isolation, operation rollback, actual
-resource cleanup, or SQL statement atomicity. Provider tests must exercise partial-write
+Provider suites additionally verify clean persistence, interrupted-commit recovery,
+operation rollback, SQL statement atomicity and resource cleanup. They exercise partial-write
 failures, disk exhaustion where applicable, continued use after recoverable
 errors, aborted cleanup, and constraint preservation with concurrent writes.
 

@@ -22,9 +22,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut connection = client.connect().await?;
         connection
             .execute(
-                "CREATE TABLE users (id INT NOT NULL, name VARCHAR(80))",
+                "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(80) UNIQUE)",
                 &[],
             )
+            .await?;
+        connection
+            .execute("CREATE INDEX users_id ON users(id)", &[])
             .await?;
         connection
             .execute(
@@ -65,7 +68,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new(LocalEngine::new(FileStorageManager::open(&path)?));
     let mut connection = client.connect().await?;
     let ResultSet::Rows(mut rows) = connection
-        .execute("SELECT id, name FROM users ORDER BY id", &[])
+        .execute("SELECT id, name FROM users WHERE id = 1 ORDER BY id", &[])
         .await?
     else {
         return Err("expected rows".into());

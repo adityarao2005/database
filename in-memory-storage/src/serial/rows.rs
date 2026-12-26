@@ -58,12 +58,32 @@ impl RowRead<SerialStorageManager> for SerialTransaction {
 
     async fn lookup(
         &self,
-        _id: <SerialStorageManager as StorageManager>::IndexId,
-        _search: IndexSearch,
+        id: u64,
+        search: IndexSearch,
     ) -> Result<RowStream<SerialStorageManager>, StorageError> {
-        Err(StorageError::UnsupportedOperation(
-            "indexes are not supported yet".to_string(),
-        ))
+        use local_engine::storage::catalog::CatalogRead;
+        let index = self
+            .indexes
+            .get(&id)
+            .ok_or_else(|| StorageError::NotFound(format!("index {id}")))?;
+        let ids = index.lookup(search)?;
+        let table_id = index.table_id;
+        let columns = self
+            .get_table(table_id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound("index table".into()))?
+            .columns;
+        let snapshot = self.head.clone();
+        Ok(Box::pin(stream::iter(ids.into_iter().map(move |row_id| {
+            let row = snapshot
+                .get_row(table_id, row_id)
+                .ok_or_else(|| StorageError::Unusable("index refers to missing row".into()))?;
+            Ok(Row {
+                columns: columns.clone(),
+                values: row.tuple,
+                row_id,
+            })
+        }))))
     }
 }
 
@@ -263,10 +283,7 @@ mod tests {
         // Batch insert where second row duplicates PK -> whole batch commit is dropped
         let err = block_on(tx.insert(
             table_id,
-            &[
-                &[Value::Int(2), Value::Null],
-                &[Value::Int(1), Value::Null],
-            ],
+            &[&[Value::Int(2), Value::Null], &[Value::Int(1), Value::Null]],
         ))
         .unwrap_err();
         assert!(matches!(err, StorageError::ConstraintViolation(_)));
@@ -315,7 +332,11 @@ mod tests {
             block_on(tx2.resolve_relation("users")).unwrap(),
             Some(RelationId::Table(id)) if id == table_id
         ));
-        assert!(block_on(tx2.resolve_relation("accounts")).unwrap().is_none());
+        assert!(
+            block_on(tx2.resolve_relation("accounts"))
+                .unwrap()
+                .is_none()
+        );
 
         block_on(tx2.drop_constraint(table_id, 1)).unwrap();
         block_on(tx2.drop_table(table_id)).unwrap();

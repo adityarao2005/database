@@ -166,7 +166,10 @@ impl SchemaWrite<MockStorage> for MockTx {
     async fn drop_table(&mut self, id: ()) -> Result<(), StorageError> {
         unreachable!("not used by transaction lifecycle tests")
     }
-    async fn create_index(&mut self, definition: CreateIndex<MockStorage>) -> Result<(), StorageError> {
+    async fn create_index(
+        &mut self,
+        definition: CreateIndex<MockStorage>,
+    ) -> Result<(), StorageError> {
         unreachable!("not used by transaction lifecycle tests")
     }
     async fn drop_index(&mut self, id: ()) -> Result<(), StorageError> {

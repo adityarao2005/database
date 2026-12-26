@@ -2,7 +2,7 @@
 
 `FileStorageManager` implements the local engine's storage traits with a versioned
 paged file and its own bounded LRU buffer pool. It persists schema, stable object
-IDs, row locations, values, NOT NULL and primary/unique keys. It has no dependency
+IDs, row locations, values, NOT NULL, primary/unique keys and index definitions. It has no dependency
 on the in-memory backend outside tests.
 
 ```rust,ignore
@@ -30,7 +30,7 @@ Run the embedded example with a new path:
 cargo run -p file-storage --example embedded -- /tmp/my-new-database.db
 ```
 
-It creates, inserts, selects, updates, deletes, rolls back, closes/reopens and
+It creates a keyed table and index, inserts, selects, updates, deletes, rolls back, closes/reopens and
 verifies persisted values. The resulting file remains at the supplied path.
 
 Transactions are serial. Connections should share one manager/LocalEngine;
@@ -41,19 +41,29 @@ Dropping an unfinished transaction discards its unpublished catalog and rows.
 
 Successful commits flush page data and sync before publishing/syncing the new
 catalog root. An I/O failure makes the manager unusable. Drop all handles and
-reopen; an uncertain commit may have published. Invalid/corrupt/unsupported files
-are rejected without rewriting them. Full recovery after crashes/torn writes and
-directory-entry durability for newly created files are not promised.
+reopen; an uncertain commit may have published. Opening recovers a valid commit root after an interrupted or torn publication,
+ignoring partial orphan tails. It validates all data reachable from the selected
+root and rebuilds in-memory index entries. Opening never rewrites the file;
+unsupported formats, two invalid roots and corrupt published data are rejected.
+A lost commit confirmation still means an uncertain outcome. Recovery assumes
+previously synced pages survive and the filesystem honors sync ordering; it does
+not repair arbitrary data corruption. Creation also syncs the parent directory
+on Unix; other platforms do not promise directory-entry durability.
 
 This MVP uses blocking file I/O, append-only copy-on-write pages, an in-memory
 catalog/row directory and full key validation. Rollback, update and deletion may
-leave unreachable pages; compaction/reclamation and WAL recovery are deferred.
-Cache frames are bounded, while catalog metadata, mutation batches and constraint
-validation workspace scale with database/statement size. Individual row/catalog
-blobs are limited to 64 MiB and tables to 4096 columns. Indexes, views, foreign
+leave unreachable pages; compaction/reclamation are deferred. Crash recovery uses shadow paging rather
+than a WAL.
+Cache frames are bounded, while catalog metadata, index entries, matching row-ID
+lists, mutation batches and validation/rebuild workspace scale with database or
+statement size. Index definitions persist, but their B-tree entries are rebuilt
+on open and after affected-table mutations; on-disk indexes and incremental
+maintenance remain future work. Individual row/catalog
+blobs are limited to 64 MiB and tables to 4096 columns. Views, foreign
 keys and checks are explicitly unsupported.
 
 See the [format, cache and durability design](../docs/design/file_storage.md).
 Run `cargo test -p file-storage`; tests cover a shared memory/file SQL contract,
 one/two-frame caches, multi-page values, process locking/reopen, corruption
-rejection, constraint atomicity, and commit fault injection.
+rejection, constraint/index atomicity, index access page reads, commit fault
+injection and subprocess interruption/recovery.

@@ -97,17 +97,51 @@ impl FileStorageManager {
             pool.flush()?;
             pool.publish(0, blob, 0)?;
             pool.publish(0, blob, 1)?;
+            // The file's contents and its new directory entry must both persist.
+            #[cfg(unix)]
+            std::fs::File::open(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            )?
+            .sync_all()?;
             (catalog, 0)
         } else {
-            let left = pool.root(0)?;
-            let right = pool.root(1)?;
-            if left.0.abs_diff(right.0) > 1 || (left.0 == right.0 && left.1 != right.1) {
-                return Err(buffer::corrupt("inconsistent commit roots"));
-            }
-            let (generation, blob) = if left.0 >= right.0 { left } else { right };
-            let catalog = codec::decode_catalog(&pool.read(blob, CATALOG)?)?;
+            // A torn publication can damage only the alternate root. Never fall
+            // back from a checksum-valid root whose referenced data is corrupt.
+            let left = pool.root(0);
+            let right = pool.root(1);
+            let (generation, blob) = match (left, right) {
+                (Ok(left), Ok(right)) => {
+                    if left.0.abs_diff(right.0) > 1 || (left.0 == right.0 && left.1 != right.1) {
+                        return Err(buffer::corrupt("inconsistent commit roots"));
+                    }
+                    if left.0 >= right.0 { left } else { right }
+                }
+                (Ok(root), Err(e)) | (Err(e), Ok(root))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    root
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+            };
+            let mut catalog = codec::decode_catalog(&pool.read(blob, CATALOG)?)?;
             for table in catalog.tables.values() {
                 validate_table(table, |blob| codec::decode_row(&pool.read(blob, ROW)?))
+                    .map_err(|e| buffer::corrupt(e.to_string()))?;
+            }
+            for index in catalog.indexes.values_mut() {
+                let table = &catalog.tables[&index.table_id];
+                index
+                    .rebuild(table.rows.iter().map(|(&id, &blob)| {
+                        pool.read(blob, ROW)
+                            .and_then(|bytes| codec::decode_row(&bytes))
+                            .map(|values| (id, values))
+                            .map_err(storage_io)
+                    }))
                     .map_err(|e| buffer::corrupt(e.to_string()))?;
             }
             (catalog, generation)
@@ -213,7 +247,7 @@ fn with_pool<T>(
 }
 fn unsupported() -> StorageError {
     StorageError::UnsupportedOperation(
-        "file backend does not support indexes, views, foreign keys or checks".into(),
+        "file backend does not support views, foreign keys or checks".into(),
     )
 }
 fn invalid(message: impl Into<String>) -> StorageError {
@@ -246,6 +280,19 @@ impl FileTransaction {
     }
     fn install(&mut self, table: Table) -> Result<(), StorageError> {
         validate_table(&table, |blob| self.read_row(blob).map_err(io::Error::other))?;
+        let mut indexes = self.catalog.indexes.clone();
+        for index in indexes
+            .values_mut()
+            .filter(|index| index.table_id == table.id)
+        {
+            index.rebuild(
+                table
+                    .rows
+                    .iter()
+                    .map(|(&id, &blob)| self.read_row(blob).map(|row| (id, row))),
+            )?;
+        }
+        self.catalog.indexes = indexes;
         self.catalog.tables.insert(table.id, table);
         self.dirty = true;
         Ok(())

@@ -132,8 +132,8 @@ stateDiagram-v2
     Unusable --> Dropped: connection drops unusable backend handle
 ```
 
-`Aborted` is a planned execution state: SQL execution is not implemented yet.
-Today, local commit and rollback failures conservatively leave the handle
+`Aborted` is implemented: any SQL statement failure inside an explicit transaction
+requires rollback. Local commit and rollback failures conservatively leave the handle
 `Unusable`. A polled commit future can be cancelled; the handle has already moved
 its transaction out and marked itself unusable, while dropping the future drops
 the transaction value. The provider must make that cancellation safe and must not
@@ -482,8 +482,8 @@ open. These must not be silently selected by individual storage providers:
   for engine validation, including protection of absent-key checks and foreign-key
   checks. Atomic writes alone do not prevent concurrent constraint violations.
 - **Identifier rules:** SQL preparation folds unquoted names to lowercase and
-  preserves double-quoted names, using exact storage lookups. The namespace for
-  index names still needs to be specified.
+  preserves double-quoted names, using exact storage lookups. Index names use a separate database-wide namespace, resolved by
+  `CatalogRead::resolve_index`; constraint names are scoped to a table.
 - **Index comparison:** specify key ordering, NULL ordering and uniqueness,
   string comparison, and whether prefix bounds are supported. Composite keys alone
   do not define how ranges compare.

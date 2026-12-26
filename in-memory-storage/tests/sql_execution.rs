@@ -481,7 +481,7 @@ fn test_ddl_renames_drops_and_quoted_identifiers() {
         );
         assert!(matches!(
             connection.execute("DROP INDEX missing", &[]).await,
-            Err(ExecutionError::UnsupportedFeature(_))
+            Err(ExecutionError::InvalidQuery(_))
         ));
     });
 }

@@ -10,6 +10,8 @@ use std::{
 pub(crate) struct Catalog {
     pub last_table: u64,
     pub tables: BTreeMap<u64, Table>,
+    pub last_index: u64,
+    pub indexes: BTreeMap<u64, local_engine::storage::index::OrderedIndex>,
 }
 #[derive(Clone)]
 pub(crate) struct Table {
@@ -267,6 +269,24 @@ pub(crate) fn encode_catalog(catalog: &Catalog) -> io::Result<Vec<u8>> {
             e.number(blob.len);
         }
     }
+    // Optional version-1 catalog extension. Old catalogs have no indexes.
+    e.number(0x494e444558303031);
+    e.number(catalog.last_index);
+    e.number(catalog.indexes.len() as u64);
+    for index in catalog.indexes.values() {
+        e.number(index.id);
+        e.number(index.table_id);
+        e.text(&index.name);
+        e.byte(u8::from(index.is_unique));
+        e.byte(match index.access {
+            local_engine::storage::schema::IndexAccess::Exact => 0,
+            local_engine::storage::schema::IndexAccess::Ordered => 1,
+        });
+        e.number(index.columns.len() as u64);
+        for id in &index.columns {
+            e.number(*id);
+        }
+    }
     e.finish()
 }
 pub(crate) fn decode_catalog(bytes: &[u8]) -> io::Result<Catalog> {
@@ -276,6 +296,7 @@ pub(crate) fn decode_catalog(bytes: &[u8]) -> io::Result<Catalog> {
     let mut catalog = Catalog {
         last_table,
         tables: BTreeMap::new(),
+        ..Catalog::default()
     };
     let mut names = HashSet::new();
     for _ in 0..tables {
@@ -384,6 +405,62 @@ pub(crate) fn decode_catalog(bytes: &[u8]) -> io::Result<Catalog> {
             .is_some()
         {
             return Err(corrupt("duplicate table ID"));
+        }
+    }
+    if d.position < bytes.len() {
+        use local_engine::storage::{
+            index::OrderedIndex,
+            schema::{CreateIndex, IndexAccess},
+        };
+        if d.number()? != 0x494e444558303031 {
+            return Err(corrupt("unknown catalog extension"));
+        }
+        catalog.last_index = d.number()?;
+        let count = d.count(35)?;
+        let mut names = HashSet::new();
+        for _ in 0..count {
+            let id = d.number()?;
+            let table_id = d.number()?;
+            let name = d.text()?;
+            let is_unique = d.boolean()?;
+            let access = match d.byte()? {
+                0 => IndexAccess::Exact,
+                1 => IndexAccess::Ordered,
+                _ => return Err(corrupt("invalid index access")),
+            };
+            if id == 0
+                || id > catalog.last_index
+                || !names.insert(name.clone())
+                || catalog.indexes.contains_key(&id)
+            {
+                return Err(corrupt("invalid index identity"));
+            }
+            let count = d.count(8)?;
+            let mut columns = Vec::with_capacity(count);
+            for _ in 0..count {
+                columns.push(d.number()?);
+            }
+            let table = catalog
+                .tables
+                .get(&table_id)
+                .ok_or_else(|| corrupt("missing index table"))?;
+            let index = OrderedIndex::new::<crate::FileStorageManager>(
+                id,
+                CreateIndex {
+                    table_id,
+                    name,
+                    columns,
+                    is_unique,
+                    access,
+                },
+                &table
+                    .columns
+                    .iter()
+                    .map(|c| (c.id, c.data_type.clone()))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| corrupt(e.to_string()))?;
+            catalog.indexes.insert(id, index);
         }
     }
     d.finish()?;

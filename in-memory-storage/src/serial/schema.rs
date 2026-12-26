@@ -129,9 +129,9 @@ impl SchemaWrite<SerialStorageManager> for SerialTransaction {
                     "duplicate column id {col_id} in constraint"
                 )));
             }
-            let col = col_map.get(col_id).ok_or_else(|| {
-                StorageError::InvalidInput(format!("unknown column id {col_id}"))
-            })?;
+            let col = col_map
+                .get(col_id)
+                .ok_or_else(|| StorageError::InvalidInput(format!("unknown column id {col_id}")))?;
             if is_pk && !col.not_null {
                 return Err(StorageError::InvalidInput(format!(
                     "primary key column '{}' must be NOT NULL",
@@ -291,20 +291,42 @@ impl SchemaWrite<SerialStorageManager> for SerialTransaction {
 
     async fn create_index(
         &mut self,
-        _definition: CreateIndex<SerialStorageManager>,
-    ) -> Result<<SerialStorageManager as StorageManager>::IndexId, StorageError> {
-        Err(StorageError::UnsupportedOperation(
-            "indexes are not supported yet".to_string(),
-        ))
+        definition: CreateIndex<SerialStorageManager>,
+    ) -> Result<u64, StorageError> {
+        if self.indexes.values().any(|i| i.name == definition.name) {
+            return Err(StorageError::AlreadyExists(definition.name));
+        }
+        let columns = self
+            .head
+            .get_table_columns(definition.table_id)
+            .ok_or_else(|| StorageError::NotFound("index table".into()))?;
+        let rows = self
+            .head
+            .get_table_data(definition.table_id)
+            .ok_or_else(|| StorageError::NotFound("index table".into()))?;
+        let id = self
+            .last_index
+            .checked_add(1)
+            .ok_or_else(|| StorageError::InvalidInput("index ID overflow".into()))?;
+        let mut index = local_engine::storage::index::OrderedIndex::new(
+            id,
+            definition,
+            &columns
+                .into_iter()
+                .map(|c| (c.id, c.data_type))
+                .collect::<Vec<_>>(),
+        )?;
+        index.rebuild(rows.map(|row| Ok((row.row_id, row.tuple))))?;
+        self.indexes.insert(id, index);
+        self.last_index = id;
+        Ok(id)
     }
 
-    async fn drop_index(
-        &mut self,
-        _id: <SerialStorageManager as StorageManager>::IndexId,
-    ) -> Result<(), StorageError> {
-        Err(StorageError::UnsupportedOperation(
-            "indexes are not supported yet".to_string(),
-        ))
+    async fn drop_index(&mut self, id: u64) -> Result<(), StorageError> {
+        self.indexes
+            .remove(&id)
+            .ok_or_else(|| StorageError::NotFound(format!("index {id}")))?;
+        Ok(())
     }
 
     async fn replace_view(

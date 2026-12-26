@@ -10,8 +10,7 @@ columns, and inconsistent VALUES widths return `InvalidQuery`.
 
 Preparation APIs remain separate from execution. `LocalConnectionHandle::execute`
 uses them to validate SQL and parameters, bind expressions to ordered columns,
-check types, and execute against the active storage transaction. Logical
-optimization and index selection remain deferred.
+check types, and execute against the active storage transaction. SELECT uses conservative index selection; cost-based optimization remains deferred.
 
 ## Entry points
 
@@ -44,8 +43,9 @@ catalog, parameter, or execution work fails.
 | INSERT | One table, optional distinct target-column list, one or more equally sized VALUES rows. Omitted columns become NULL and must permit NULL. |
 | UPDATE | One table with an optional alias, distinct scalar assignment targets, optional WHERE. |
 | DELETE | One table with an optional alias, optional WHERE. |
-| CREATE TABLE | Optional IF NOT EXISTS, nonempty distinct column list, optional NULL/NOT NULL. Produces `storage::schema::CreateTable` directly. |
+| CREATE TABLE | Optional IF NOT EXISTS, nonempty distinct column list, optional NULL/NOT NULL; column/table PRIMARY KEY and UNIQUE, including named and composite keys. |
 | DROP | One TABLE/INDEX/VIEW, optional IF EXISTS, RESTRICT semantics. |
+| CREATE INDEX | Optional UNIQUE and IF NOT EXISTS; a name, one table, and a nonempty list of distinct column names. |
 | ALTER TABLE | RENAME TO and RENAME COLUMN only. |
 
 Expressions include qualified/unqualified columns, NULL, Boolean/string/numeric
@@ -59,12 +59,29 @@ Supported creation types map to `engine::helpers::DataType`: INT/INTEGER/BIGINT,
 REAL/FLOAT/DOUBLE/DOUBLE PRECISION without precision modifiers, BOOL/BOOLEAN,
 DATE, TIME without precision or zone, CHAR/CHARACTER(n), and
 VARCHAR/CHARACTER VARYING/CHAR VARYING(n). Character lengths must be explicitly
-positive and have no unit modifier. Numeric precision, defaults, keys, checks,
+positive and have no unit modifier. Numeric precision, defaults, checks,
 referential constraints, and vendor-specific table options are rejected for now.
+
+PRIMARY KEY implies NOT NULL on all key columns; explicit NULL conflicts are
+rejected. Only one primary key is allowed. Key columns must exist and be distinct;
+constraint names must be distinct within a table. Unnamed constraints receive
+collision-free internal names. UNIQUE permits repeated NULLs, including composite
+keys containing any NULL. NULLS DISTINCT is accepted; NULLS NOT DISTINCT,
+deferrability, expression keys, index methods/options, and key ordering modifiers
+are rejected. Preparation validates the complete definition before execution;
+table and constraint installation share the statement's storage transaction.
+A failure aborts an explicit transaction or rolls back autocommit.
+
+Index names use a separate database-wide namespace. CREATE UNIQUE INDEX validates
+existing data and enforces subsequent writes, with the same NULL behavior as
+UNIQUE. IF NOT EXISTS is a no-op for an existing index name. DROP INDEX supports
+IF EXISTS; dropping an index does not remove a separately declared key constraint.
+Table/column renames retain index IDs and bindings; dropping a table removes its
+owned indexes. Index definitions and mutations commit or roll back with rows.
 
 Joins, multiple FROM sources, subqueries, CTEs, set operations, DISTINCT,
 aggregates/functions, GROUP BY/HAVING, windows, casts, IN/BETWEEN/LIKE,
-INSERT SELECT, RETURNING, upserts, CREATE INDEX/VIEW, and CASCADE are deferred.
+INSERT SELECT, RETURNING, upserts, CREATE VIEW, and CASCADE are deferred.
 Numeric ORDER BY positions are rejected. Catalog validation accepts a unique bare
 output alias in ORDER BY; aliases embedded in expressions are not resolved as
 output aliases. Ordinary view metadata can be read for name validation, but view
@@ -107,8 +124,17 @@ The public `Executable::execute` path on `Client` connections and transaction
 guards supports SELECT, INSERT VALUES, UPDATE, DELETE, basic CREATE TABLE,
 DROP TABLE, and table/column renames. DROP VIEW is delegated when the storage
 provider supports views, but view expansion for SELECT remains unsupported.
-DROP INDEX currently returns `UnsupportedFeature`: the catalog has no lookup by
-index name. The in-memory provider supports neither indexes nor views.
+CREATE/DROP INDEX and key constraints work with both storage providers. Neither
+provider supports views.
+
+SELECT can use a full index key, equality on leading columns, or a bound on the
+next column, extracted from AND-connected column/constant comparisons (including
+parameters and reversed comparisons). The full predicate is still evaluated on
+every candidate. OR, computed column expressions, NULL lookups, and mixed numeric
+lookup types fall back to a table scan. There is no implicit cast of index bounds
+that could lose numeric precision. Contradictory bounds return no matches, rather
+than a storage error. Index access does not replace ORDER BY sorting and carries
+no SQL ordering guarantee. UPDATE and DELETE currently scan.
 
 Expression binding and predicate/assignment type checking happen before scanning,
 including for empty tables and mutations that match no rows. Values must match

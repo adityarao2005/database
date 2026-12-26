@@ -100,6 +100,7 @@ impl Decoder {
                 })
             }
             sql::Statement::CreateTable(t) => create_table(t),
+            sql::Statement::CreateIndex(i) => create_index(i),
             sql::Statement::Drop {
                 object_type,
                 if_exists,
@@ -539,43 +540,195 @@ fn relation(table: sql::TableWithJoins) -> Result<Relation, ExecutionError> {
     })
 }
 
+fn index_columns(columns: Vec<sql::IndexColumn>) -> Result<Vec<String>, ExecutionError> {
+    let mut names = Vec::new();
+    for c in columns {
+        require(
+            c.operator_class.is_none()
+                && c.column.options.sort.is_none()
+                && c.column.options.nulls_first.is_none()
+                && c.column.with_fill.is_none(),
+            "index expressions, ordering and operator classes",
+        )?;
+        let sql::Expr::Identifier(id) = c.column.expr else {
+            return Err(unsupported("index expressions"));
+        };
+        names.push(identifier(&id)?);
+    }
+    if names.is_empty() {
+        return Err(invalid("key requires columns"));
+    }
+    distinct(&names)?;
+    Ok(names)
+}
+
+fn primary_key(
+    k: sql::PrimaryKeyConstraint,
+) -> Result<(Option<String>, Vec<sql::IndexColumn>), ExecutionError> {
+    require(
+        k.index_name.is_none()
+            && k.index_type.is_none()
+            && k.include.is_empty()
+            && k.index_options.is_empty()
+            && k.characteristics.is_none(),
+        "primary key options",
+    )?;
+    Ok((k.name.as_ref().map(identifier).transpose()?, k.columns))
+}
+
+fn unique_key(
+    k: sql::UniqueConstraint,
+) -> Result<(Option<String>, Vec<sql::IndexColumn>), ExecutionError> {
+    require(
+        k.index_name.is_none()
+            && k.index_type.is_none()
+            && k.include.is_empty()
+            && k.index_options.is_empty()
+            && k.characteristics.is_none()
+            && matches!(k.index_type_display, sql::KeyOrIndexDisplay::None)
+            && !matches!(k.nulls_distinct, sql::NullsDistinctOption::NotDistinct),
+        "unique constraint options",
+    )?;
+    Ok((k.name.as_ref().map(identifier).transpose()?, k.columns))
+}
+
+fn create_index(i: sql::CreateIndex) -> Result<Statement, ExecutionError> {
+    require(
+        i.using.is_none()
+            && !i.concurrently
+            && !i.r#async
+            && i.include.is_empty()
+            && i.nulls_distinct != Some(false)
+            && i.with.is_empty()
+            && i.predicate.is_none()
+            && i.index_options.is_empty()
+            && i.alter_options.is_empty(),
+        "CREATE INDEX options",
+    )?;
+    Ok(Statement::CreateIndex {
+        name: name(
+            i.name
+                .as_ref()
+                .ok_or_else(|| invalid("index requires a name"))?,
+        )?,
+        table: name(&i.table_name)?,
+        columns: index_columns(i.columns)?,
+        unique: i.unique,
+        if_not_exists: i.if_not_exists,
+    })
+}
+
 fn create_table(t: sql::CreateTable) -> Result<Statement, ExecutionError> {
     use crate::storage::schema::{ColumnSpec, CreateTable};
-    // Compare all fields so vendor options cannot silently disappear.
     let expected = sql::helpers::stmt_create_table::CreateTableBuilder::new(t.name.clone())
         .columns(t.columns.clone())
+        .constraints(t.constraints.clone())
         .if_not_exists(t.if_not_exists)
         .build();
-    require(t == expected, "CREATE TABLE constraints and table options")?;
+    require(t == expected, "CREATE TABLE options")?;
     if t.columns.is_empty() {
         return Err(invalid("table requires at least one column"));
     }
+    // Keep optional names until all explicit names have been reserved.
+    let mut keys: Vec<(Option<String>, Vec<String>, bool)> = Vec::new();
     let mut columns = Vec::new();
+    let mut explicit_null = HashSet::new();
     for c in t.columns {
+        let column_name = identifier(&c.name)?;
         let mut nullable = None;
         for option in c.options {
-            require(option.name.is_none(), "named column options")?;
+            let outer_name = option.name.as_ref().map(identifier).transpose()?;
             let value = match option.option {
-                sql::ColumnOption::Null => true,
-                sql::ColumnOption::NotNull => false,
+                sql::ColumnOption::Null | sql::ColumnOption::NotNull => {
+                    require(outer_name.is_none(), "named nullability")?;
+                    matches!(option.option, sql::ColumnOption::Null)
+                }
+                sql::ColumnOption::PrimaryKey(k) => {
+                    let (inner_name, cols) = primary_key(k)?;
+                    require(cols.is_empty(), "column primary key column list")?;
+                    keys.push((outer_name.or(inner_name), vec![column_name.clone()], true));
+                    continue;
+                }
+                sql::ColumnOption::Unique(k) => {
+                    let (inner_name, cols) = unique_key(k)?;
+                    require(cols.is_empty(), "column unique column list")?;
+                    keys.push((outer_name.or(inner_name), vec![column_name.clone()], false));
+                    continue;
+                }
                 _ => return Err(unsupported("column constraints and defaults")),
             };
             if nullable.replace(value).is_some() {
                 return Err(invalid("repeated or conflicting nullability"));
             }
         }
+        if nullable == Some(true) {
+            explicit_null.insert(column_name.clone());
+        }
         columns.push(ColumnSpec {
-            name: identifier(&c.name)?,
+            name: column_name,
             data_type: data_type(c.data_type)?,
             is_nullable: nullable.unwrap_or(true),
         });
     }
     distinct(&columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())?;
+    for k in t.constraints {
+        let (primary, (name, cols)) = match k {
+            sql::TableConstraint::PrimaryKey(k) => (true, primary_key(k)?),
+            sql::TableConstraint::Unique(k) => (false, unique_key(k)?),
+            _ => {
+                return Err(unsupported(
+                    "table constraints other than PRIMARY KEY and UNIQUE",
+                ));
+            }
+        };
+        keys.push((name, index_columns(cols)?, primary));
+    }
+    if keys.iter().filter(|k| k.2).count() > 1 {
+        return Err(invalid("table has multiple primary keys"));
+    }
+    let mut names = HashSet::new();
+    for (name, _, _) in &keys {
+        if let Some(name) = name
+            && (name.is_empty() || !names.insert(name.clone()))
+        {
+            return Err(invalid("empty or duplicate constraint name"));
+        }
+    }
+    let mut constraints = Vec::new();
+    for (index, (name, cols, primary)) in keys.into_iter().enumerate() {
+        distinct(&cols)?;
+        for name in &cols {
+            let c = columns
+                .iter_mut()
+                .find(|c| c.name == *name)
+                .ok_or_else(|| invalid(format!("unknown key column: {name}")))?;
+            if primary {
+                if explicit_null.contains(name) {
+                    return Err(invalid("primary key cannot be declared NULL"));
+                }
+                c.is_nullable = false;
+            }
+        }
+        let name = name.unwrap_or_else(|| {
+            let mut candidate = format!("__key_{}", index + 1);
+            while names.contains(&candidate) {
+                candidate.push('_');
+            }
+            names.insert(candidate.clone());
+            candidate
+        });
+        constraints.push(KeyConstraint {
+            name,
+            columns: cols,
+            primary,
+        });
+    }
     Ok(Statement::CreateTable {
         definition: CreateTable {
             name: name(&t.name)?,
             columns,
         },
+        constraints,
         if_not_exists: t.if_not_exists,
     })
 }

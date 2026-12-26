@@ -118,7 +118,15 @@ pub enum Statement {
         selection: Option<Expression>,
     },
     CreateTable {
+        constraints: Vec<KeyConstraint>,
         definition: crate::storage::schema::CreateTable,
+        if_not_exists: bool,
+    },
+    CreateIndex {
+        name: String,
+        table: String,
+        columns: Vec<String>,
+        unique: bool,
         if_not_exists: bool,
     },
     Drop {
@@ -135,6 +143,14 @@ pub enum Statement {
         column: String,
         name: String,
     },
+}
+
+/// A SQL key definition; stable column IDs are resolved during execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyConstraint {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

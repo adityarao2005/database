@@ -24,6 +24,7 @@ fn test_create_table_maps_storage_types() {
     let Statement::CreateTable {
         definition,
         if_not_exists,
+        ..
     } = q.statement
     else {
         panic!("expected CREATE TABLE")
@@ -178,10 +179,8 @@ fn test_unsupported_features_are_not_discarded() {
         "DROP TABLE t CASCADE",
         "DROP TABLE t, u",
         "CREATE TABLE t (id INT DEFAULT 1)",
-        "CREATE TABLE t (id INT PRIMARY KEY)",
         "CREATE TABLE t (id DECIMAL(10, 2))",
         "CREATE TABLE t (name VARCHAR)",
-        "CREATE TABLE t (id INT, UNIQUE (id))",
         "CREATE TEMPORARY TABLE t (id INT)",
         "CREATE TABLE t AS SELECT 1",
         "ALTER TABLE t ADD COLUMN id INT",
@@ -283,4 +282,63 @@ fn test_anonymous_parameters_follow_source_order() {
     };
     assert_eq!(s.offset, Some(Expression::Parameter(1)));
     assert_eq!(s.limit, Some(Expression::Parameter(2)));
+}
+
+#[test]
+fn test_prepare_primary_unique_and_index_definitions() {
+    for sql in [
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT CONSTRAINT uq UNIQUE)",
+        "CREATE TABLE t (a INT, b INT, CONSTRAINT pk PRIMARY KEY (a,b), UNIQUE (b))",
+        "CREATE TABLE t (a INT CONSTRAINT pk PRIMARY KEY, b INT UNIQUE NULLS DISTINCT)",
+        "CREATE INDEX IF NOT EXISTS ix ON t (a,b)",
+        "CREATE UNIQUE INDEX ix ON t (a)",
+    ] {
+        assert!(prepare_query(sql).is_ok(), "{sql}");
+    }
+    let q = prepare_query(
+        "CREATE TABLE t (a INT, b INT, PRIMARY KEY (a,b), CONSTRAINT __key_1 UNIQUE (b))",
+    )
+    .unwrap();
+    let Statement::CreateTable {
+        definition,
+        constraints,
+        ..
+    } = q.statement
+    else {
+        panic!()
+    };
+    assert!(definition.columns.iter().all(|c| !c.is_nullable));
+    assert_ne!(constraints[0].name, constraints[1].name);
+    for sql in [
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+        "CREATE TABLE t (a INT NULL PRIMARY KEY)",
+        "CREATE TABLE t (a INT, PRIMARY KEY (missing))",
+        "CREATE TABLE t (a INT, UNIQUE (a,a))",
+        "CREATE TABLE t (a INT, CONSTRAINT k UNIQUE (a), CONSTRAINT k PRIMARY KEY (a))",
+        "CREATE INDEX ix ON t (a,a)",
+    ] {
+        assert!(
+            matches!(prepare_query(sql), Err(ExecutionError::InvalidQuery(_))),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "CREATE TABLE t (a INT UNIQUE NULLS NOT DISTINCT)",
+        "CREATE TABLE t (a INT, UNIQUE (a) DEFERRABLE)",
+        "CREATE TABLE t (a INT, PRIMARY KEY (a DESC))",
+        "CREATE TABLE t (a INT, CHECK (a > 0))",
+        "CREATE INDEX ix ON t (a + 1)",
+        "CREATE INDEX ix ON t (a DESC)",
+        "CREATE INDEX ix ON t (a) WHERE a > 0",
+        "CREATE INDEX ix ON t (a) INCLUDE (b)",
+        "CREATE INDEX ix ON t USING HASH (a)",
+    ] {
+        assert!(
+            matches!(
+                prepare_query(sql),
+                Err(ExecutionError::UnsupportedFeature(_))
+            ),
+            "{sql}"
+        );
+    }
 }

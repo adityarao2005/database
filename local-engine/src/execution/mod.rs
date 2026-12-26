@@ -1,6 +1,7 @@
 //! Single-relation execution with bounded, temporary result spooling.
 
 mod expression;
+mod index;
 mod sort;
 mod spool;
 #[cfg(test)]
@@ -17,7 +18,10 @@ use crate::{
         StorageError, StorageManager,
         catalog::{CatalogObjectId, CatalogRead, RelationId},
         rows::{Row, RowRead, RowWrite},
-        schema::{SchemaWrite, TableAlteration, TableDefinition},
+        schema::{
+            CreateIndex, IndexAccess, SchemaWrite, TableAlteration, TableDefinition,
+            constraints::{ConstraintKind, CreateConstraint},
+        },
     },
 };
 use expression::{BoundExpression, assign, assignment_type};
@@ -223,6 +227,7 @@ pub(crate) async fn execute<SM: StorageManager>(
             Ok(Output::Dml(count))
         }
         Statement::CreateTable {
+            constraints,
             definition,
             if_not_exists,
         } => {
@@ -239,7 +244,82 @@ pub(crate) async fn execute<SM: StorageManager>(
                     definition.name
                 )));
             }
-            tx.create_table(definition).await.map_err(storage_error)?;
+            let id = tx.create_table(definition).await.map_err(storage_error)?;
+            let table = tx
+                .get_table(id.clone())
+                .await
+                .map_err(storage_error)?
+                .ok_or_else(|| invalid("created table missing"))?;
+            for key in constraints {
+                let columns = key
+                    .columns
+                    .iter()
+                    .map(|name| {
+                        table
+                            .columns
+                            .iter()
+                            .find(|c| c.spec.name == *name)
+                            .map(|c| c.id.clone())
+                            .ok_or_else(|| invalid("unknown key column"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let kind = if key.primary {
+                    ConstraintKind::PrimaryKey { columns }
+                } else {
+                    ConstraintKind::Unique { columns }
+                };
+                tx.create_constraint(
+                    id.clone(),
+                    CreateConstraint {
+                        name: key.name,
+                        kind,
+                    },
+                )
+                .await
+                .map_err(storage_error)?;
+            }
+            Ok(Output::Ddl)
+        }
+        Statement::CreateIndex {
+            name,
+            table: table_name,
+            columns,
+            unique,
+            if_not_exists,
+        } => {
+            if tx
+                .resolve_index(&name)
+                .await
+                .map_err(storage_error)?
+                .is_some()
+            {
+                return if if_not_exists {
+                    Ok(Output::Ddl)
+                } else {
+                    Err(invalid("index already exists"))
+                };
+            }
+            let table = table::<SM>(tx, &table_name).await?;
+            let columns = columns
+                .iter()
+                .map(|name| {
+                    table
+                        .columns
+                        .iter()
+                        .find(|c| c.spec.name == *name)
+                        .map(|c| c.id.clone())
+                        .ok_or_else(|| invalid(format!("unknown index column: {name}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            tx.create_index(CreateIndex {
+                table_id: table.id,
+                name,
+                columns,
+                is_unique: unique,
+                access: IndexAccess::Ordered,
+            })
+            .await
+            .map_err(storage_error)?;
             Ok(Output::Ddl)
         }
         Statement::Drop {
@@ -248,9 +328,14 @@ pub(crate) async fn execute<SM: StorageManager>(
             if_exists,
         } => {
             if kind == ObjectKind::Index {
-                return Err(unsupported(
-                    "DROP INDEX requires catalog lookup by index name",
-                ));
+                return match tx.resolve_index(&name).await.map_err(storage_error)? {
+                    Some(id) => {
+                        tx.drop_index(id).await.map_err(storage_error)?;
+                        Ok(Output::Ddl)
+                    }
+                    None if if_exists => Ok(Output::Ddl),
+                    None => Err(invalid(format!("unknown index: {name}"))),
+                };
             }
             let Some(id) = tx.resolve_relation(&name).await.map_err(storage_error)? else {
                 return if if_exists {
@@ -429,7 +514,12 @@ async fn select_rows<SM: StorageManager>(
         )));
     }
     let mut source = if let Some(table) = &table {
-        Some(tx.scan(table.id.clone()).await.map_err(storage_error)?)
+        Some(
+            match index::access::<SM>(tx, table, select.selection.as_ref(), parameters).await? {
+                Some((id, search)) => tx.lookup(id, search).await.map_err(storage_error)?,
+                None => tx.scan(table.id.clone()).await.map_err(storage_error)?,
+            },
+        )
     } else {
         None
     };

@@ -48,6 +48,8 @@ impl Constraint {
 pub struct SerialSchema {
     pub tables: HashMap<TableId, SerialTable>,
     pub current_table_id: TableId,
+    pub indexes: std::collections::BTreeMap<u64, local_engine::storage::index::OrderedIndex>,
+    pub last_index: u64,
 }
 
 impl SerialSchema {
@@ -55,6 +57,8 @@ impl SerialSchema {
         SerialSchema {
             tables: HashMap::new(),
             current_table_id: 0,
+            indexes: Default::default(),
+            last_index: 0,
         }
     }
 }
@@ -97,7 +101,8 @@ pub trait Storage: Send + Sync {
     fn get_table_name(&self, table_id: TableId) -> Option<String>;
     fn get_table_columns(&self, table_id: TableId) -> Option<Vec<SerialColumn>>;
     fn get_table_constraints(&self, table_id: TableId) -> Option<Vec<SerialConstraint>>;
-    fn get_table_data(&self, table_id: TableId) -> Option<Box<dyn Iterator<Item = RowData> + Send>>;
+    fn get_table_data(&self, table_id: TableId)
+    -> Option<Box<dyn Iterator<Item = RowData> + Send>>;
     fn last_table_id(&self) -> TableId;
     fn last_row_id(&self, table_id: TableId) -> Option<RowId>;
     fn last_constraint_id(&self, table_id: TableId) -> Option<ConstraintId>;
@@ -218,10 +223,7 @@ impl Storage for BaseStorage {
     }
 
     fn get_table_columns(&self, table_id: TableId) -> Option<Vec<SerialColumn>> {
-        self.schema
-            .tables
-            .get(&table_id)
-            .map(|t| t.columns.clone())
+        self.schema.tables.get(&table_id).map(|t| t.columns.clone())
     }
 
     fn get_table_constraints(&self, table_id: TableId) -> Option<Vec<SerialConstraint>> {
@@ -231,7 +233,10 @@ impl Storage for BaseStorage {
             .map(|t| t.constraints.values().cloned().collect())
     }
 
-    fn get_table_data(&self, table_id: TableId) -> Option<Box<dyn Iterator<Item = RowData> + Send>> {
+    fn get_table_data(
+        &self,
+        table_id: TableId,
+    ) -> Option<Box<dyn Iterator<Item = RowData> + Send>> {
         let table = self.schema.tables.get(&table_id)?;
         let rows: Vec<RowData> = table
             .rows
@@ -448,7 +453,10 @@ impl Storage for Commit {
         }
     }
 
-    fn get_table_data(&self, table_id: TableId) -> Option<Box<dyn Iterator<Item = RowData> + Send>> {
+    fn get_table_data(
+        &self,
+        table_id: TableId,
+    ) -> Option<Box<dyn Iterator<Item = RowData> + Send>> {
         match self.tables.get(&table_id) {
             None => self.parent.get_table_data(table_id),
             Some(TableDelta::Tombstone) => None,
@@ -470,7 +478,9 @@ impl Storage for Commit {
             }) => {
                 let parent_rows = self.parent.get_table_data(table_id)?;
                 let mut rows: Vec<RowData> = parent_rows
-                    .filter(|r| !deleted_rows.contains(&r.row_id) && !upsert_rows.contains_key(&r.row_id))
+                    .filter(|r| {
+                        !deleted_rows.contains(&r.row_id) && !upsert_rows.contains_key(&r.row_id)
+                    })
                     .collect();
 
                 rows.extend(
@@ -698,7 +708,10 @@ mod tests {
                 name: None,
                 last_row_id: Some(3),
                 last_constraint_id: None,
-                upsert_rows: HashMap::from([(3, vec![Value::Int(3), Value::String("carol".into())])]),
+                upsert_rows: HashMap::from([(
+                    3,
+                    vec![Value::Int(3), Value::String("carol".into())],
+                )]),
                 deleted_rows: HashSet::from([2]),
                 deleted_columns: HashSet::new(),
                 upsert_columns: HashMap::new(),
@@ -715,7 +728,10 @@ mod tests {
                 name: Some("accounts".to_string()),
                 last_row_id: None,
                 last_constraint_id: None,
-                upsert_rows: HashMap::from([(3, vec![Value::Int(3), Value::String("carol_v2".into())])]),
+                upsert_rows: HashMap::from([(
+                    3,
+                    vec![Value::Int(3), Value::String("carol_v2".into())],
+                )]),
                 deleted_rows: HashSet::new(),
                 deleted_columns: HashSet::new(),
                 upsert_columns: HashMap::new(),

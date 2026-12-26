@@ -197,7 +197,7 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
                 tx.rollback()?;
                 self.current_transaction = TransactionState::Idle;
                 Ok(())
-            },
+            }
             _ => Err(TransactionError::InvalidState(String::from(
                 "Not in a transaction",
             ))),

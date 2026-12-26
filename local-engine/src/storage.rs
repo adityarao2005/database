@@ -1,3 +1,5 @@
+pub mod index;
+
 use async_trait::async_trait;
 use engine::helpers::errors::TransactionError;
 
@@ -99,6 +101,15 @@ pub mod catalog {
         ) -> Result<Option<TableDefinition<SM>>, StorageError>
         where
             Self: Sized;
+        /// Resolve an index in the database-wide index namespace.
+        async fn resolve_index(&self, _name: &str) -> Result<Option<SM::IndexId>, StorageError>
+        where
+            Self: Sized,
+        {
+            Err(StorageError::UnsupportedOperation(
+                "index name lookup".into(),
+            ))
+        }
         async fn get_index(
             &self,
             id: SM::IndexId,
@@ -262,7 +273,10 @@ pub mod schema {
     pub trait SchemaWrite<SM: StorageManager> {
         /// Creates a table and assigns IDs to its columns, preserving input order.
         /// The returned ID can be passed to `CatalogRead::get_table` to resolve columns.
-        async fn create_table(&mut self, definition: CreateTable) -> Result<SM::TableId, StorageError>
+        async fn create_table(
+            &mut self,
+            definition: CreateTable,
+        ) -> Result<SM::TableId, StorageError>
         where
             Self: Sized;
 

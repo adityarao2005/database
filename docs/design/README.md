@@ -8,7 +8,7 @@ The `engine` crate now provides the generic `Client<E>`, `Engine`,
 storage; `in-memory-storage` provides a serial implementation and `file-storage`
 provides paged persistence with a bounded buffer pool. See the
 [file storage design](./file_storage.md) for publication, locking and durability
-limits. Remote execution and full crash recovery remain deferred. The diagrams below describe the intended
+limits. Interrupted commits recover through alternating commit roots; remote execution remains deferred. The diagrams below describe the intended
 architecture; backend-specific classes may still be design targets.
 
 Current execution returns `ResultSet` values with owned row cursors and column
@@ -91,12 +91,11 @@ transaction context.
 
 ## SQL String Parser
 
-The planned parser is the upstream [`sqlparser` crate](https://docs.rs/sqlparser/),
+The local engine uses the upstream [`sqlparser` crate](https://docs.rs/sqlparser/),
 also known as [sqlparser-rs](https://github.com/apache/datafusion-sqlparser-rs).
-The custom parser crate has been removed; upstream integration is planned. The local engine will adapt upstream
-syntax AST nodes into database-owned schema and execution representations and
-reject unsupported features during preparation. Storage will use those
-database-owned types rather than depending on a parser's syntax AST.
+Preparation lowers its syntax AST into database-owned statements and expressions,
+rejecting unsupported features explicitly. Storage does not depend on syntax AST
+nodes. See [supported SQL](./sql_preparation.md) for the implemented subset.
 
 `Connection::execute(sql, parameters)` delegates preparation and execution to its
 backend/session. With an embedded
@@ -123,36 +122,22 @@ flowchart LR
 
 ### Prepared statements and parameters
 
-Preparation accepts SQL containing positional `?` placeholders. Execution accepts
-an ordered list of typed values. Each placeholder has its own one-based position,
-in source order across the whole statement, including subqueries. For example,
-`SELECT name FROM users WHERE id = ? AND active = ?` binds `[42, true]`.
-The planned engine preparation adapter will assign these positions from upstream
-placeholder nodes; parsing does not bind or interpolate values.
+Preparation accepts positional `?` placeholders or numbered `$1`, `$2`, ...
+parameters. Each `?` has its own position in source order. Numbered parameters may
+repeat or appear out of order, but their distinct indices must be contiguous from
+one. Styles cannot mix. `SELECT name FROM users WHERE id = ? AND active = ?`
+binds `[Value::Int(42), Value::Boolean(true)]`.
 
-The current public entry point is
-`execute(&mut self, query: &str, values: &[Values])`. `Values` is the current name
-of the scalar value enum (`Value` in the planned examples). Backend implementations
-are responsible for preparing SQL internally and binding values separately; it never interpolates
-parameters into SQL text. `Value` is an enum covering supported SQL values,
-including NULL, strings, integers, floats, and other supported scalar types.
-Parameter count and type compatibility are checked before execution.
+The public entry point is `execute(&mut self, query: &str, values: &[Value])`.
+The local backend prepares SQL internally and binds values separately; it never
+interpolates values into SQL. Parameter arity and context-specific types are
+checked before execution. Named parameters remain unsupported.
 
-An explicit public `prepare` method is not required initially. Parameterized
-execution does not promise reuse of a prepared plan: session-local caching or an
-explicit reusable statement API may be added later. Any cached prepared handles
-must remain scoped to their originating session and be invalidated or revalidated
-when schema changes make their metadata or plans stale.
-
-Client libraries may later offer `:name` or `$1` notation. They must normalize it
-to `?` before preparation and reorder or duplicate execution values to match each
-occurrence. This requires SQL-aware handling that preserves quoted text and comments.
-For example, two occurrences of `:id` become two `?` placeholders with the same
-value supplied twice. Only `?` is part of the database's parameter contract;
-upstream support for other spellings does not expand that contract.
+There is no public reusable prepared-statement handle or plan cache. A future
+cache would need session scoping and schema-change invalidation or revalidation.
 
 Placeholders represent values, not identifiers, keywords, or SQL fragments.
-See the parser design for the integration plan and parameter contract.
+See the [preparation design](./sql_preparation.md) for the parameter contract.
 
 ## Database Engines
 
@@ -270,34 +255,6 @@ errors include it too. `TransactionError::CompletionLost` means confirmation was
 lost, not that commit or rollback definitely failed. Dropped completions still
 require backends to record failures and protect subsequent session use.
 
-### Planned execution results and column metadata
-
-The planned API returns `Result<ExecutionResult<'_>, Error>`. Errors are represented by
-Rust's outer `Result`, rather than a successful enum variant. The planned result
-shape is:
-
-```rust,ignore
-enum ExecutionResult<'a> {
-    Rows(RowStream<'a>),
-    Command(CommandResult),
-}
-
-enum CommandResult {
-    RowsAffected(u64),
-    DdlSuccess,
-}
-```
-
-`RowStream` exposes ordered column metadata through `columns()`, including column
-names or aliases and SQL types. Metadata is available even for an empty result;
-nullability may be exposed when it can be determined reliably. Each row is a tuple
-of typed values in column order. The stream yields `Result<Tuple, Error>` because
-execution or transport can fail after streaming begins. A total row count is not
-known upfront; callers can count rows as they consume them.
-
-The actual result determines the variant, rather than the statement category.
-For example, a mutation with `RETURNING` would return rows if that feature is added.
-DDL reports command success without manufacturing an empty row stream.
 
 Borrowed live streams remain a possible future API. The implemented local RowSet
 owns a temporary snapshot result and permits another operation, transaction
@@ -308,11 +265,12 @@ Explicit transactions commit only through `commit`; delivery failures observed
 while the originating transaction is active mark it aborted. The
 [result delivery design](./result_delivery.md) defines the current contract.
 
-The same execution entry point handles DML and DDL, including CREATE/DROP INDEX
-and ALTER TABLE/VIEW/INDEX. The local engine validates DDL against its catalog and
-coordinates schema and storage updates. Index maintenance also happens during
-INSERT, UPDATE, and DELETE. These are planned engine responsibilities; the current
-engine crate remains a scaffold.
+The same execution entry point handles the supported DML and DDL: table
+creation/drop/renames and index creation/drop. `CREATE TABLE` accepts column and
+table PRIMARY KEY/UNIQUE declarations. Storage assigns stable IDs and maintains
+independent user-visible indexes during row writes. SELECT can use full-key,
+equality-prefix, and range lookups, while rechecking the complete WHERE predicate.
+Views, joins, aggregates, ALTER INDEX and general ALTER TABLE remain deferred.
 
 
 ### Local Storage

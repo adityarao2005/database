@@ -95,15 +95,12 @@ impl BufferPool {
             ));
         }
         let len = file.metadata()?.len();
-        if len % PAGE_SIZE as u64 != 0 {
-            return Err(corrupt("truncated database page"));
-        }
         Ok(Self {
             file,
             frames: HashMap::new(),
             capacity,
             clock: 0,
-            next: (len / PAGE_SIZE as u64).max(2),
+            next: len.div_ceil(PAGE_SIZE as u64).max(2),
             stats: BufferPoolStats::default(),
             poisoned: false,
             #[cfg(test)]
@@ -137,6 +134,13 @@ impl BufferPool {
             .ok_or_else(|| corrupt("page offset overflow"))
     }
     fn write_page(&mut self, id: u64, page: &[u8; PAGE_SIZE]) -> io::Result<()> {
+        #[cfg(test)]
+        if self.fault == 8 && id >= 2 {
+            self.file.seek(SeekFrom::Start(Self::offset(id)?))?;
+            self.file.write_all(&page[..PAGE_SIZE / 2])?;
+            self.file.sync_all()?;
+            std::process::exit(88);
+        }
         #[cfg(test)]
         if self.fault == 1 {
             self.poisoned = true;
@@ -310,6 +314,10 @@ impl BufferPool {
     pub fn publish(&mut self, generation: u64, blob: Blob, slot: u64) -> io::Result<()> {
         self.healthy()?;
         #[cfg(test)]
+        if self.fault == 4 {
+            std::process::exit(88);
+        }
+        #[cfg(test)]
         if self.fault == 2 {
             self.poisoned = true;
             return Err(io::Error::other("injected pre-publication failure"));
@@ -322,13 +330,29 @@ impl BufferPool {
         page[24..32].copy_from_slice(&blob.head.to_le_bytes());
         page[32..40].copy_from_slice(&blob.len.to_le_bytes());
         seal(&mut page);
+        #[cfg(test)]
+        if self.fault == 5 {
+            self.file.seek(SeekFrom::Start(Self::offset(slot)?))?;
+            self.file.write_all(&page[..PAGE_SIZE / 2])?;
+            self.file.sync_all()?;
+            std::process::exit(88);
+        }
         self.write_page(slot, &page)?;
+        #[cfg(test)]
+        if self.fault == 6 {
+            std::process::exit(88);
+        }
         #[cfg(test)]
         if self.fault == 3 {
             self.poisoned = true;
             return Err(io::Error::other("injected post-publication failure"));
         }
-        self.sync()
+        self.sync()?;
+        #[cfg(test)]
+        if self.fault == 7 {
+            std::process::exit(88);
+        }
+        Ok(())
     }
     pub fn root(&mut self, slot: u64) -> io::Result<(u64, Blob)> {
         let mut page = [0; PAGE_SIZE];
@@ -337,6 +361,7 @@ impl BufferPool {
         if &page[..8] != FILE_MAGIC {
             return Err(corrupt("not a database file"));
         }
+        verify(&page)?;
         let version = u32::from_le_bytes(page[8..12].try_into().unwrap());
         if version != 1 {
             return Err(io::Error::new(
@@ -344,12 +369,15 @@ impl BufferPool {
                 format!("unsupported database version {version}"),
             ));
         }
-        verify(&page)?;
         if u32::from_le_bytes(page[12..16].try_into().unwrap()) != PAGE_SIZE as u32 {
             return Err(corrupt("invalid page size"));
         }
+        let generation = u64_at(&page, 16);
+        if generation != 0 && generation % 2 != slot {
+            return Err(corrupt("commit root in wrong slot"));
+        }
         Ok((
-            u64_at(&page, 16),
+            generation,
             Blob {
                 head: u64_at(&page, 24),
                 len: u64_at(&page, 32),

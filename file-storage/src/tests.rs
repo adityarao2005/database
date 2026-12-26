@@ -251,3 +251,119 @@ fn test_dropped_storage_transaction_discards_spilled_private_pages() {
         tx.rollback().unwrap();
     });
 }
+
+// This child exits inside commit without running transaction or pool destructors.
+#[test]
+fn test_crash_publication_child() {
+    let Ok(path) = std::env::var("DATABASE_CRASH_TEST_PATH") else {
+        return;
+    };
+    let fault: u8 = std::env::var("DATABASE_CRASH_TEST_POINT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    block_on(async {
+        let manager = FileStorageManager::open(path).unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        tx.insert(1, &[&[Value::Int(2)]]).await.unwrap();
+        manager.pool.lock().unwrap().fault = fault;
+        tx.commit().await.unwrap();
+        panic!("crash hook was not reached");
+    });
+}
+
+#[test]
+fn test_recover_interrupted_commits_and_continue_writing() {
+    for fault in [4, 5, 6, 7, 8] {
+        let dir = Temp::new();
+        block_on(async {
+            let manager = FileStorageManager::create(dir.file()).unwrap();
+            let mut tx = manager.begin_transaction().await.unwrap();
+            let id = tx.create_table(definition()).await.unwrap();
+            tx.insert(id, &[&[Value::Int(1)]]).await.unwrap();
+            tx.commit().await.unwrap();
+        });
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::test_crash_publication_child"])
+            .env("DATABASE_CRASH_TEST_PATH", dir.file())
+            .env("DATABASE_CRASH_TEST_POINT", fault.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            status.status.code(),
+            Some(88),
+            "fault {fault}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let before = std::fs::read(dir.file()).unwrap();
+        block_on(async {
+            let manager = FileStorageManager::open(dir.file()).unwrap();
+            assert_eq!(
+                std::fs::read(dir.file()).unwrap(),
+                before,
+                "open must not rewrite recovered files"
+            );
+            let mut tx = manager.begin_transaction().await.unwrap();
+            let rows = tx
+                .scan(1)
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let values: Vec<_> = rows.into_iter().map(|row| row.values).collect();
+            assert_eq!(values[0], vec![Value::Int(1)]);
+            match fault {
+                4 | 5 | 8 => assert_eq!(values.len(), 1),
+                7 => assert_eq!(values, vec![vec![Value::Int(1)], vec![Value::Int(2)]]),
+                _ => assert!(values.len() == 1 || values.len() == 2),
+            }
+            tx.insert(1, &[&[Value::Int(3)]]).await.unwrap();
+            tx.commit().await.unwrap();
+            drop(manager);
+            let manager = FileStorageManager::open(dir.file()).unwrap();
+            let tx = manager.begin_transaction().await.unwrap();
+            let rows = tx.scan(1).await.unwrap().collect::<Vec<_>>().await;
+            assert_eq!(
+                rows.last().unwrap().as_ref().unwrap().values,
+                vec![Value::Int(3)]
+            );
+            tx.rollback().unwrap();
+        });
+    }
+}
+
+#[test]
+fn test_legacy_catalog_without_index_extension() {
+    // The original empty catalog contains only last_table and table_count.
+    let catalog = codec::decode_catalog(&[0; 16]).unwrap();
+    assert!(catalog.indexes.is_empty());
+    assert_eq!(catalog.last_index, 0);
+}
+
+#[test]
+fn test_invalid_persisted_index_definition_is_rejected() {
+    use local_engine::storage::schema::{CreateIndex, IndexAccess};
+    block_on(async {
+        let dir = Temp::new();
+        let manager = FileStorageManager::create(dir.file()).unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        let table_id = tx.create_table(definition()).await.unwrap();
+        let id = tx
+            .create_index(CreateIndex {
+                table_id,
+                name: "ix".into(),
+                columns: vec![1],
+                is_unique: false,
+                access: IndexAccess::Ordered,
+            })
+            .await
+            .unwrap();
+        let mut catalog = tx.catalog.clone();
+        catalog.indexes.get_mut(&id).unwrap().columns = vec![99];
+        assert!(codec::decode_catalog(&codec::encode_catalog(&catalog).unwrap()).is_err());
+        tx.rollback().unwrap();
+    });
+}

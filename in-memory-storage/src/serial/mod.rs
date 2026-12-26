@@ -41,12 +41,19 @@ impl StorageManager for SerialStorageManager {
 pub struct SerialTransaction {
     pub(super) guard: OwnedMutexGuard<SerialSchema>,
     pub(super) head: Arc<dyn Storage>,
+    pub(super) indexes: std::collections::BTreeMap<u64, local_engine::storage::index::OrderedIndex>,
+    pub(super) last_index: u64,
 }
 
 impl SerialTransaction {
     pub(super) fn new(guard: OwnedMutexGuard<SerialSchema>) -> Self {
         let base: Arc<dyn Storage> = Arc::new(BaseStorage::new(guard.clone()));
-        Self { guard, head: base }
+        Self {
+            indexes: guard.indexes.clone(),
+            last_index: guard.last_index,
+            guard,
+            head: base,
+        }
     }
 
     /// Runs `mutate` on a fresh `Commit` layered on `self.head`, validates `table_id`,
@@ -59,6 +66,21 @@ impl SerialTransaction {
         let mut next = Commit::new(self.head.clone());
         let result = mutate(&mut next)?;
         validate_table_constraints(&next, table_id)?;
+        let mut indexes = self.indexes.clone();
+        if next.get_table_name(table_id).is_none() {
+            indexes.retain(|_, index| index.table_id != table_id);
+        } else {
+            for index in indexes
+                .values_mut()
+                .filter(|index| index.table_id == table_id)
+            {
+                let rows = next
+                    .get_table_data(table_id)
+                    .ok_or_else(|| StorageError::NotFound("indexed table".into()))?;
+                index.rebuild(rows.map(|row| Ok((row.row_id, row.tuple))))?;
+            }
+        }
+        self.indexes = indexes;
         self.head = Arc::new(next);
         Ok(result)
     }
@@ -68,6 +90,8 @@ impl SerialTransaction {
 impl Transaction<SerialStorageManager> for SerialTransaction {
     async fn commit(mut self) -> Result<(), TransactionError> {
         self.head.apply_to(&mut self.guard);
+        self.guard.indexes = std::mem::take(&mut self.indexes);
+        self.guard.last_index = self.last_index;
         Ok(())
     }
 

@@ -23,10 +23,24 @@ a row wait retains that fetch. EOF, terminal error or early close releases the
 result. Requests have a 30 second deadline. Cleanup after transport or runtime
 loss also depends on the server expiring abandoned handles.
 
-The [loopback test](tests/connector.rs) exercises an actual HTTP/2 channel
-against a scripted service. The [session tests](tests/session.rs) control
-acknowledgements, cancellation and lease renewal in process. The standalone
-server and adapter to the embedded SQL engine remain planned.
+Use `GrpcConnector::with_bearer_token(channel, token)?` on a TLS channel for
+authenticated deployments. See the [runnable client](../server/examples/client.rs).
+
+## Exporting an engine
+
+`GrpcExporter::new(engine)` serves an engine with the loopback development
+defaults. Use `GrpcExporter::with_config(engine, config)?` for tokens,
+leases and limits. Pass `exporter.service()` to Tonic so customized request
+limits apply before Protobuf decoding. The exporter owns the engine and
+creates one bounded worker per session. Call `exporter.shutdown().await` while
+the runtime is still running to finish cleanup. The application supplies
+the listener and TLS configuration.
+
+See the [embedding example](../server/examples/exporter.rs) and
+[standalone binary](../server/README.md). The [exporter tests](tests/exporter.rs)
+drive sequence, lease, cancellation and paging edge cases directly. The
+[session tests](tests/session.rs) and [loopback test](tests/connector.rs)
+exercise the connector against scripted services.
 
 ## Low-level bindings
 
@@ -43,5 +57,4 @@ Use the reply checks documented in the protocol library before accepting a
 response. `GrpcConnector` applies negotiated limits during reply decoding
 and tracks session sequences and transaction generations for you.
 
-These bindings supply RPC dispatch. They do not start a runtime, listen on a
-port or execute SQL. Run `cargo test -p database-grpc` from the workspace root.
+Run `cargo test -p database-grpc` from the workspace root.

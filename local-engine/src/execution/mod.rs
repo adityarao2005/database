@@ -2,6 +2,7 @@
 
 mod expression;
 mod index;
+pub(crate) mod limits;
 mod sort;
 mod spool;
 #[cfg(test)]
@@ -124,11 +125,12 @@ pub(crate) async fn execute<SM: StorageManager>(
     tx: &mut SM::Tx,
     sql: &str,
     parameters: &[Value],
+    budget: Option<&Arc<limits::TempBudget>>,
 ) -> Result<Output, ExecutionError> {
     let prepared = prepare_query_with_catalog::<SM>(sql, tx).await?;
     prepared.validate_parameters(parameters)?;
     match prepared.statement {
-        Statement::Select(select) => select_rows::<SM>(tx, select, parameters).await,
+        Statement::Select(select) => select_rows::<SM>(tx, select, parameters, budget).await,
         Statement::Insert {
             table: name,
             columns: targets,
@@ -426,6 +428,7 @@ async fn select_rows<SM: StorageManager>(
     tx: &SM::Tx,
     select: Select,
     parameters: &[Value],
+    budget: Option<&Arc<limits::TempBudget>>,
 ) -> Result<Output, ExecutionError> {
     let table = if let Some(r) = &select.relation {
         Some(table::<SM>(tx, &r.name).await?)
@@ -506,7 +509,9 @@ async fn select_rows<SM: StorageManager>(
     let limit = count(select.limit.as_ref(), usize::MAX)?;
     let offset = count(select.offset.as_ref(), 0)?;
     let metadata: Arc<[Column]> = metadata.into();
-    let mut output = spool::Writer::new(projection.len()).map_err(spool::error)?;
+    let budget = budget.map(limits::TempBudget::statement);
+    let mut output = spool::Writer::new(projection.len(), budget.as_ref().map(|b| b.output()))
+        .map_err(spool::error)?;
     if limit == 0 {
         return Ok(Output::Rows(RowSet::new(
             metadata,
@@ -525,7 +530,7 @@ async fn select_rows<SM: StorageManager>(
     };
     let mut constant_pending = table.is_none();
     let mut sorter = (!orders.is_empty())
-        .then(|| sort::Sorter::new(select.order_by, orders.len() + projection.len()));
+        .then(|| sort::Sorter::new(select.order_by, orders.len() + projection.len(), budget));
     let mut skip = offset;
     let mut produced = 0;
     let mut scanned = 0;

@@ -1,7 +1,12 @@
+use std::convert::Infallible;
+
+use bytes::Bytes;
 use database_grpc::{client, database_server::Database, server};
 use database_protocol::{
     Codec, DEFAULT_LIMITS, HANDLE_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, v1::*,
 };
+use http_body::Frame;
+use http_body_util::{BodyExt, StreamBody};
 use tonic::{
     Code, Request, Response, Status,
     codegen::{Service, http},
@@ -104,6 +109,63 @@ async fn decoder_rejects_invalid_commands_before_dispatch() {
         let error = Status::from_header_map(response.headers()).unwrap();
         assert_eq!(error.code(), code);
     }
+}
+
+async fn fragmented_open(parts: &[&[u8]]) -> http::Response<tonic::body::Body> {
+    let frames: Vec<_> = parts
+        .iter()
+        .map(|part| Ok::<_, Infallible>(Frame::data(Bytes::copy_from_slice(part))))
+        .collect();
+    let request = http::Request::post("/database.v1.Database/OpenSession")
+        .header("content-type", "application/grpc")
+        .body(StreamBody::new(futures_util::stream::iter(frames)))
+        .unwrap();
+    server(TestService).call(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn fragmented_handshake_requires_a_complete_header_and_payload() {
+    // The third fragment straddles the five-byte gRPC header and payload.
+    // Offer major 1 and a packed list with the typed-parameters feature.
+    let parts: &[&[u8]] = &[&[0, 0], &[0, 0], &[5, 8], &[1, 26, 1], &[1]];
+    let reply = fragmented_open(parts).await;
+    let frame = reply.into_body().collect().await.unwrap().to_bytes();
+    let decoded = Codec::default()
+        .decode::<OpenSessionReply>(&frame[5..])
+        .unwrap();
+    let Some(open_session_reply::Outcome::Opened(opened)) = decoded.outcome else {
+        panic!("expected a successful handshake")
+    };
+    assert_eq!(opened.features, [Feature::TypedParameters as i32]);
+
+    for truncated in [&parts[..2], &parts[..4]] {
+        let reply = fragmented_open(truncated).await;
+        assert_eq!(
+            Status::from_header_map(reply.headers()).unwrap().code(),
+            Code::Internal
+        );
+    }
+}
+
+#[tokio::test]
+async fn fragmented_handshake_rejects_an_incompatible_major_and_oversized_payload() {
+    let reply = fragmented_open(&[&[0, 0], &[0, 0, 2, 8], &[2]]).await;
+    assert_eq!(
+        Status::from_header_map(reply.headers()).unwrap().code(),
+        Code::FailedPrecondition
+    );
+
+    // A valid unknown field puts this request over the SQL protocol limit
+    // while remaining inside Tonic's transport limit.
+    let padding = DEFAULT_LIMITS.max_request_bytes as usize;
+    let mut prefix = vec![8, 1, 0x7a];
+    prost::encode_length_delimiter(padding, &mut prefix).unwrap();
+    let len = ((prefix.len() + padding) as u32).to_be_bytes();
+    let reply = fragmented_open(&[&[0], &len, &prefix, &vec![0; padding]]).await;
+    assert_eq!(
+        Status::from_header_map(reply.headers()).unwrap().code(),
+        Code::ResourceExhausted
+    );
 }
 
 #[tokio::test]

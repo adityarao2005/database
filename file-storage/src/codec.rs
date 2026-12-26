@@ -1,5 +1,6 @@
 //! Version-1 encoding, independent of SQL parser syntax trees.
 use crate::buffer::{Blob, MAX_BLOB, corrupt};
+use chrono::{NaiveTime, Timelike};
 use engine::helpers::{DataType, Value};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -101,6 +102,13 @@ impl Encoder {
             Value::Date(d) => {
                 self.byte(5);
                 self.text(&d.to_string());
+            }
+            // V1 text can represent a leap second only after second 59.
+            // Retain the existing encoding for every time it can round-trip.
+            Value::Time(t) if t.nanosecond() >= 1_000_000_000 && t.second() != 59 => {
+                self.byte(7);
+                self.0.extend(t.num_seconds_from_midnight().to_le_bytes());
+                self.0.extend(t.nanosecond().to_le_bytes());
             }
             Value::Time(t) => {
                 self.byte(6);
@@ -204,6 +212,18 @@ impl<'a> Decoder<'a> {
                     .parse()
                     .map_err(|_| corrupt("invalid stored time"))?,
             ),
+            7 => {
+                let seconds = u32::from_le_bytes(self.take(4)?.try_into().unwrap());
+                let nanos = u32::from_le_bytes(self.take(4)?.try_into().unwrap());
+                if seconds % 60 == 59 || nanos < 1_000_000_000 {
+                    return Err(corrupt("noncanonical stored leap second"));
+                }
+                Value::Time(
+                    NaiveTime::from_num_seconds_from_midnight_opt(seconds, 0)
+                        .and_then(|time| time.with_nanosecond(nanos))
+                        .ok_or_else(|| corrupt("invalid stored leap second"))?,
+                )
+            }
             _ => return Err(corrupt("unknown value tag")),
         })
     }
@@ -465,4 +485,45 @@ pub(crate) fn decode_catalog(bytes: &[u8]) -> io::Result<Catalog> {
     }
     d.finish()?;
     Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_values_keep_v1_text_except_for_unrepresentable_leap_positions() {
+        for text in ["12:00:01.123", "23:59:60.500"] {
+            let value = Value::Time(text.parse().unwrap());
+            let mut v1 = 1u64.to_le_bytes().to_vec();
+            v1.push(6);
+            v1.extend((text.len() as u64).to_le_bytes());
+            v1.extend(text.as_bytes());
+            assert_eq!(encode_row(std::slice::from_ref(&value)).unwrap(), v1);
+            assert_eq!(decode_row(&v1).unwrap(), [value]);
+        }
+        let leap = NaiveTime::from_hms_opt(12, 0, 0)
+            .unwrap()
+            .with_nanosecond(1_123_000_000)
+            .unwrap();
+        let bytes = encode_row(&[Value::Time(leap)]).unwrap();
+        assert_eq!(bytes[8], 7);
+        assert_eq!(decode_row(&bytes).unwrap(), [Value::Time(leap)]);
+    }
+
+    #[test]
+    fn malformed_and_noncanonical_raw_times_are_rejected() {
+        for (seconds, nanos) in [
+            (86_400u32, 1_000_000_000u32),
+            (59, 1_000_000_000),
+            (3, 999_999_999),
+            (3, 2_000_000_000),
+        ] {
+            let mut bytes = 1u64.to_le_bytes().to_vec();
+            bytes.push(7);
+            bytes.extend(seconds.to_le_bytes());
+            bytes.extend(nanos.to_le_bytes());
+            assert!(decode_row(&bytes).is_err());
+        }
+    }
 }

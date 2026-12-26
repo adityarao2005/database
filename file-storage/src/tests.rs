@@ -49,6 +49,31 @@ fn definition() -> CreateTable {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_last_pool_owner_releases_lock_even_with_inherited_descriptor() {
+    let dir = Temp::new();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.file())
+        .unwrap();
+    file.try_lock().unwrap();
+    // Model the duplicate a concurrently spawned child holds until exec.
+    let inherited = file.try_clone().unwrap();
+    let pool = BufferPool::new(file, 1).unwrap();
+    let next = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.file())
+        .unwrap();
+    assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+    drop(pool);
+    next.try_lock().unwrap();
+    drop(inherited);
+}
+
+#[test]
 fn test_pool_pin_exhaustion_dirty_eviction_and_cache_hits() {
     let dir = Temp::new();
     let file = OpenOptions::new()

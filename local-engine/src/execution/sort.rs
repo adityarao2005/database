@@ -1,8 +1,9 @@
 use engine::helpers::{Value, errors::ExecutionError};
-use std::cmp::Ordering;
+use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     expression::compare,
+    limits::StatementBudget,
     spool::{self, Reader, Writer},
 };
 use crate::query::Ordering as SortOrder;
@@ -16,6 +17,7 @@ pub(super) struct Sorter {
     batch: Vec<Vec<Value>>,
     bytes: usize,
     runs: Vec<Option<Reader>>,
+    budget: Option<Arc<StatementBudget>>,
     #[cfg(test)]
     peak_rows: usize,
     #[cfg(test)]
@@ -23,13 +25,14 @@ pub(super) struct Sorter {
 }
 
 impl Sorter {
-    pub fn new(orders: Vec<SortOrder>, width: usize) -> Self {
+    pub fn new(orders: Vec<SortOrder>, width: usize, budget: Option<Arc<StatementBudget>>) -> Self {
         Self {
             orders,
             width,
             batch: Vec::new(),
             bytes: 0,
             runs: Vec::new(),
+            budget,
             #[cfg(test)]
             peak_rows: 0,
             #[cfg(test)]
@@ -79,7 +82,8 @@ impl Sorter {
         if let Some(e) = failure {
             return Err(e);
         }
-        let mut writer = Writer::new(self.width).map_err(spool::error)?;
+        let mut writer = Writer::new(self.width, self.budget.as_ref().map(|b| b.sort_run()))
+            .map_err(spool::error)?;
         for row in self.batch.drain(..) {
             writer.append(&row).map_err(spool::error)?;
         }
@@ -95,7 +99,9 @@ impl Sorter {
                     self.runs[level] = Some(run);
                     break;
                 }
-                Some(left) => run = merge(left, run, self.width, &self.orders)?,
+                Some(left) => {
+                    run = merge(left, run, self.width, &self.orders, self.budget.as_ref())?
+                }
             }
             level += 1;
         }
@@ -108,12 +114,12 @@ impl Sorter {
         for run in self.runs.into_iter().rev().flatten() {
             result = Some(match result {
                 None => run,
-                Some(left) => merge(left, run, self.width, &self.orders)?,
+                Some(left) => merge(left, run, self.width, &self.orders, self.budget.as_ref())?,
             });
         }
         match result {
             Some(run) => Ok(run),
-            None => Writer::new(self.width)
+            None => Writer::new(self.width, self.budget.as_ref().map(|b| b.sort_run()))
                 .and_then(Writer::finish)
                 .map_err(spool::error),
         }
@@ -125,8 +131,9 @@ fn merge(
     mut right: Reader,
     width: usize,
     orders: &[SortOrder],
+    budget: Option<&Arc<StatementBudget>>,
 ) -> Result<Reader, ExecutionError> {
-    let mut writer = Writer::new(width).map_err(spool::error)?;
+    let mut writer = Writer::new(width, budget.map(|b| b.sort_run())).map_err(spool::error)?;
     let mut l = left.next_record().map_err(spool::error)?;
     let mut r = right.next_record().map_err(spool::error)?;
     loop {
@@ -197,7 +204,7 @@ mod tests {
             ascending: true,
             nulls_first: None,
         }];
-        let mut sorter = Sorter::new(orders, 2);
+        let mut sorter = Sorter::new(orders, 2, None);
         for n in (0..4097).rev() {
             sorter
                 .push(vec![Value::Int(n), Value::String("x".repeat(2048))])

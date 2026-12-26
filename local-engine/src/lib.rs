@@ -18,14 +18,31 @@ use std::sync::{
 };
 
 use crate::storage::{StorageManager, Transaction};
+pub use execution::limits::ExecutionLimits;
+use execution::limits::TempBudget;
 
 pub struct LocalEngine<SM: StorageManager> {
     storage_manager: SM,
+    budget: Option<Arc<TempBudget>>,
 }
 
 impl<SM: StorageManager> LocalEngine<SM> {
+    /// Create an embedded engine without temporary file quotas.
     pub fn new(storage_manager: SM) -> Self {
-        Self { storage_manager }
+        Self {
+            storage_manager,
+            budget: None,
+        }
+    }
+
+    /// Share a temporary file budget across all sessions and owned results.
+    /// Limit failures during production return [`ExecutionError::ResourceExhausted`]
+    /// before autocommit and abort an explicit transaction.
+    pub fn with_limits(storage_manager: SM, limits: ExecutionLimits) -> Self {
+        Self {
+            storage_manager,
+            budget: Some(Arc::new(TempBudget::new(limits))),
+        }
     }
 }
 
@@ -251,6 +268,7 @@ impl<'engine, SM: StorageManager> Executable for LocalConnectionHandle<'engine, 
             guard.tx.as_mut().expect("statement owns its transaction"),
             query,
             values,
+            self.engine.budget.as_ref(),
         )
         .await?
         .into_result()?;

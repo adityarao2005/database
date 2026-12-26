@@ -7,9 +7,11 @@ use tonic::codegen::{Body, Bytes, StdError};
 
 mod codec;
 mod connector;
+mod exporter;
 mod values;
 
 pub use connector::{GrpcConnector, GrpcSession};
+pub use exporter::{ExporterConfig, GrpcExporter};
 
 tonic::include_proto!("database.v1");
 

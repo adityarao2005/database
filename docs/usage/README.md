@@ -90,10 +90,13 @@ limits. The example leaves the database file at the supplied path.
 
 ## Standalone and remote execution
 
-Use the [protocol library](../../protocol/README.md) to encode, decode and
-validate [v1 Protobuf messages](../../protocol/proto/database_v1.proto).
-The [gRPC bindings](../../grpc/README.md) generate a client and server interface
-from the same schema. Cargo builds both with a bundled Protobuf compiler.
+Start `cargo run -p database-server -- --memory` and wait for the server's
+`LISTENING` line. In a second terminal, run
+`cargo run -p database-server --example client`. The example creates its own
+table in a transaction and rolls back after the query. See the
+[server guide](../../server/README.md) for file storage, TLS and tokens.
+The [gRPC bindings](../../grpc/README.md) and [protocol library](../../protocol/README.md)
+build with a bundled Protobuf compiler.
 
 The [remote engine](../../remote-engine/README.md) accepts a connector.
 With a compatible service already running, use a Tokio runtime with timers
@@ -118,10 +121,9 @@ An explicit rollback waits for confirmation. Dropping the guard queues
 rollback and later operations wait for that cleanup. A lost commit confirmation
 leaves the outcome uncertain. Reconcile it before retrying a write.
 
-Run `cargo test -p remote-engine -p database-grpc` for a JSON Lines connector
-and gRPC tests that start their own test services. The loopback test uses an
-OS-assigned port. The [embedded engine exporter and standalone server](../design/remote_sql_db.md)
-are planned.
+Run `cargo test -p remote-engine -p database-grpc -p database-server` for a
+JSON Lines connector, gRPC bindings and end-to-end tests. The tests start
+their own services on OS-assigned loopback ports.
 
 ## Implementing a storage provider
 

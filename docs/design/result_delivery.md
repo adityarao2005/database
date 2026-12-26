@@ -52,6 +52,13 @@ metadata, SQL/parameter size, and the provider's database snapshot are outside t
 fixed tuple-buffer bound. No query returns an accidental order guarantee merely
 because an implementation currently traverses row IDs in order.
 
+`LocalEngine::with_limits` reserves encoded temporary bytes before writing
+output and sort runs. The per-statement total includes overlapping merge
+inputs and outputs. Unread spools retain their share of the engine-wide
+budget until the source closes. Exhaustion returns
+`ExecutionError::ResourceExhausted`. The [server](../../server/README.md)
+uses this profile by default. `LocalEngine::new` leaves these quotas disabled.
+
 ## Transactions and delivery failures
 
 All expression and storage errors occur during execute, before commit/row

@@ -14,9 +14,9 @@ See the [SQL subset](./docs/design/sql_preparation.md) and
 [storage limits](./docs/design/file_storage.md).
 
 The [remote engine](./remote-engine/README.md) uses the same client API over
-a replaceable connector. The [gRPC connector](./grpc/README.md) speaks the
-[v1 protocol](./protocol/README.md) and is tested against a loopback service.
-The embedded engine exporter and standalone server are still planned.
+a replaceable connector. The [standalone server](./server/README.md) exports
+one embedded engine over gRPC. It runs the same SQL and index tests over both
+storage providers through the [v1 protocol](./protocol/README.md).
 
 ## Design Docs
 
@@ -24,6 +24,19 @@ You may find design docs in [here](./docs/design/README.md)
 
 ## Usage
 
-You may find usage docs in [here](./docs/usage/README.md)
+Start a disposable server on `127.0.0.1:50051` from the workspace root.
+
+```sh
+cargo run -p database-server -- --memory
+```
+
+In a second terminal, run a transaction through the remote client.
+
+```sh
+cargo run -p database-server --example client
+```
+
+See the [usage guide](./docs/usage/README.md) for embedded execution and
+[server configuration](./server/README.md) for persistence, TLS and credentials.
 
 Contains AI generated code.

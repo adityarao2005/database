@@ -12,9 +12,10 @@ limits. Interrupted commits recover through alternating commit roots.
 The diagrams below include planned components.
 
 The [remote engine](../../remote-engine/README.md) uses a replaceable connector.
-The [gRPC connector](../../grpc/README.md) uses the [v1 codec](../../protocol/README.md)
-and has been tested against a loopback service. The [remote design](./remote_sql_db.md)
-describes the planned exporter and standalone server.
+The [gRPC connector and exporter](../../grpc/README.md) use the
+[v1 codec](../../protocol/README.md). The [standalone server](../../server/README.md)
+exports one configured local engine. The [remote design](./remote_sql_db.md)
+describes the session and result lifetimes.
 
 Current execution returns `ResultSet` values with owned row cursors and column
 metadata. Local results use bounded temporary-file spooling. Operation-specific
@@ -282,7 +283,7 @@ Local storage means that the storage of the database data is bound to the curren
 
 ### Remote Storage
 
-The proposed standalone server exports one configured embedded engine over a
+The standalone server exports one configured embedded engine over a
 port. `RemoteEngine<C>` forwards the same client/session API through a connector.
 The first connector uses gRPC and Protobuf.
 The [remote design](./remote_sql_db.md) specifies ownership, paging, cancellation,

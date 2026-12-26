@@ -21,6 +21,13 @@ Rows and catalogs can span pages. Version 1 limits each encoded blob to 64 MiB;
 decoders validate lengths/counts before allocation and reject trailing bytes,
 bad tags, broken chains, inconsistent IDs and unsupported versions.
 
+Version 1 keeps the original text encoding (tag 6) for ordinary `TIME` values
+and leap seconds following second 59. Chrono also allows a leap at a different
+second through its raw nanosecond API. Text formatting loses that distinction,
+so those values alone use tag 7 with two little-endian `u32` fields, seconds
+since midnight and raw nanoseconds. Older readers reject rows containing tag 7.
+Existing tag 6 values remain readable.
+
 The catalog persists stable IDs, names, ordered column types/nullability, key
 constraints, index definitions, allocation counters and row-ID-to-blob references.
 An optional tagged index extension follows the original version-1 catalog;
@@ -81,6 +88,8 @@ concurrent-reader or automatic-retry promise; see the
 `create` uses create_new and never overwrites a file. `open` requires an existing,
 valid database and validates catalog and referenced row chains. Both acquire an
 exclusive OS file lock for the lifetime of the manager/transactions/cursors.
+On Unix the final buffer pool owner explicitly unlocks the file so a temporary
+descriptor inherited by a child during process startup cannot delay reopening.
 Separate processes and separate managers cannot open the same file concurrently;
 connections share one manager. Aliases to the same underlying file are protected
 by the OS lock rather than a path-string registry.

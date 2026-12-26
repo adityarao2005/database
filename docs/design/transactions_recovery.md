@@ -10,8 +10,9 @@ not constitute approval of the design gate. Review this document before closing
 This document governs local transaction ownership, isolation, cancellation and
 publication. The [storage API](storage_api.md) defines provider capabilities;
 [file storage](file_storage.md) specifies page encoding and recovery details;
-[result delivery](result_delivery.md) specifies owned query snapshots. Remote
-sessions, MVCC, row locks, savepoints, background workers and WAL are deferred.
+[result delivery](result_delivery.md) specifies owned query snapshots. The
+[remote design](remote_sql_db.md) covers gRPC sessions and their workers.
+MVCC, row locks, savepoints and WAL remain deferred.
 The baseline retains the existing public method signatures.
 
 ## Decisions and alternatives

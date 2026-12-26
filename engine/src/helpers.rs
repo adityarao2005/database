@@ -40,6 +40,8 @@ pub mod errors {
         InvalidParameters(String),
         /// A schema constraint was violated.
         ConstraintViolation(String),
+        /// Execution exceeded a configured resource budget.
+        ResourceExhausted(String),
         /// The established session was lost or became unusable.
         ConnectionLost(String),
         /// Another backend execution failure.
@@ -107,6 +109,7 @@ pub mod errors {
         UnsupportedFeature => "Unsupported feature",
         InvalidParameters => "Invalid parameters",
         ConstraintViolation => "Constraint violation",
+        ResourceExhausted => "Execution limit exceeded",
         ConnectionLost => "Connection lost",
         Backend => "Execution failed",
     });

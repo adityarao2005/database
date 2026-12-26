@@ -17,7 +17,11 @@ use tokio::{
     time::timeout,
 };
 use tonic::{
-    Code, Response, Status, async_trait, body::Body, client::GrpcService, transport::Channel,
+    Code, Response, Status, async_trait,
+    body::Body,
+    client::GrpcService,
+    codegen::{Service, http},
+    transport::Channel,
 };
 
 use crate::{client, values};
@@ -62,11 +66,51 @@ impl<T> Transport for T where
 #[derive(Clone)]
 pub struct GrpcConnector<T = Channel> {
     transport: T,
+    authorization: Option<http::HeaderValue>,
 }
 
 impl<T> GrpcConnector<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            authorization: None,
+        }
+    }
+
+    /// Attach a bearer credential to every RPC, including renewals and cleanup.
+    pub fn with_bearer_token(transport: T, token: &str) -> Result<Self, ConnectionError> {
+        let invalid = || ConnectionError::InvalidConfiguration("invalid bearer token".into());
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(invalid());
+        }
+        let mut value =
+            http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid())?;
+        value.set_sensitive(true);
+        Ok(Self {
+            transport,
+            authorization: Some(value),
+        })
+    }
+}
+
+impl<T: Transport> Service<http::Request<Body>> for GrpcConnector<T> {
+    type Response = http::Response<Body>;
+    type Error = T::Error;
+    type Future = T::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.transport.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: http::Request<Body>) -> Self::Future {
+        if let Some(value) = &self.authorization {
+            req.headers_mut()
+                .insert(http::header::AUTHORIZATION, value.clone());
+        }
+        self.transport.call(req)
     }
 }
 
@@ -100,7 +144,7 @@ impl<T: Transport> Connector for GrpcConnector<T> {
         // A cancelled connect may already have allocated a server session.
         // Retain the reply so a late successful open can still send Close.
         runtime
-            .spawn(open(self.transport.clone()))
+            .spawn(open(self.clone()))
             .await
             .map_err(|_| ConnectionError::Unavailable("gRPC runtime stopped".into()))?
     }
@@ -183,6 +227,7 @@ impl CallError {
                 FailureUnsupportedFeature => ExecutionError::UnsupportedFeature(failure.message),
                 FailureInvalidParameters => ExecutionError::InvalidParameters(failure.message),
                 FailureConstraintViolation => ExecutionError::ConstraintViolation(failure.message),
+                FailureResourceExhausted => ExecutionError::ResourceExhausted(failure.message),
                 FailureUnusableSession | FailureCompletionLost | FailureProtocol => {
                     ExecutionError::ConnectionLost(failure.message)
                 }

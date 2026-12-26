@@ -10,9 +10,10 @@ SQL preparation/execution/storage remain in the embedded implementation.
 The [v1 schema](../../protocol/proto/database_v1.proto),
 [Prost codec](../../protocol/README.md) and [generated gRPC bindings](../../grpc/README.md)
 are implemented under #36. The [generic remote engine](../../remote-engine/README.md)
-and [gRPC connector](../../grpc/README.md) are implemented under #37. Tests use
-scripted peers over HTTP/2 loopback and in-process transports. The embedded
-engine exporter and server binary are planned.
+and [gRPC connector](../../grpc/README.md) are implemented under #37. The
+[exporter](../../grpc/src/exporter.rs) and [standalone binary](../../server/README.md)
+run the embedded engine behind the same interface. Tests use scripted peers,
+in-process transports and real server processes on loopback.
 The [local transaction](transactions_recovery.md) and
 [result delivery](result_delivery.md) contracts remain the behavior to preserve.
 
@@ -47,8 +48,8 @@ Database paths are server configuration, never client-supplied filesystem paths.
 | `local-engine` and providers | Existing embedded behavior and serial isolation. Server execution budgets are explicit local options, not protocol parsing in storage. |
 | `remote-engine` | Generic `RemoteEngine<C>`, connection wrapper and connector/session traits using engine-owned types. No Tonic, Protobuf or SQL AST dependency. |
 | `protocol` / `database-protocol` | Versioned schema, generated message types, validation and golden tests using Prost. Independent of the runtime, transport and engine. |
-| `grpc` / `database-grpc` | Generated Tonic RPC stubs, validated codec, wire/value adapters, `GrpcConnector` and paged delivery. The reusable `GrpcExporter<E>` is planned. |
-| New `server` / `database-server` | Binary: configure one LocalEngine with memory/file storage, runtime, exporter, listen address, credentials and shutdown. |
+| `grpc` / `database-grpc` | Generated Tonic RPC stubs, validated codec, wire/value adapters, `GrpcConnector`, `GrpcExporter<E>` and paged delivery. |
+| `server` / `database-server` | Configures one LocalEngine with memory/file storage, runtime, exporter, listen address, credentials and shutdown. |
 
 The [JSON Lines test connector](../../remote-engine/tests/json_lines.rs) exercises
 the same client API over an in-memory pipe. The generic engine has no Protobuf
@@ -210,8 +211,9 @@ bound application queues or database snapshots. See
 The server worker uses the existing connection and transaction guard. Any SQL
 statement failure aborts an explicit transaction; autocommit failures roll back.
 The exporter must retain that policy for local validation/budget failures as
-well. Malformed authenticated protocol commands close the session rather than
-leave a live transaction eligible for an unsafe later commit.
+well. Invalid sequences and commands that fail validation after the exporter
+authenticates the session close that session. The transport rejects malformed
+frames before dispatch, without authenticating a handle or consuming a sequence.
 
 Each client session actor owns ordinary RPC ordering and cleanup independently
 of a dropped caller future. Before handing off execution or commit, the generic
@@ -328,8 +330,8 @@ values, tokens and paths from routine logs; correlate using safe request metadat
 
 ## Initial limits and deployment profile
 
-The codec implements the v1 payload limits. Worker counts, execution budgets
-and lease enforcement are server tasks. `OpenSession` advertises the applicable
+The codec implements the v1 payload limits. The exporter bounds workers and
+leases. The local engine tracks temporary bytes. `OpenSession` advertises the applicable
 limits. A client can accept stricter server limits, never relax them.
 Measure complete encoded envelope sizes, including row/page overhead.
 
@@ -347,11 +349,15 @@ Measure complete encoded envelope sizes, including row/page overhead.
 | Operation deadline; session idle lease; renewal interval | 30 s; 60 s; 20 s |
 | Result idle lease; absolute result lifetime; absolute explicit transaction lifetime | 120 s; 10 min; 120 s |
 
-Reserve result admission before executing SQL; release it if the result is a
-command/error. Track temporary-file budgets inside local spool/sort production,
-not by checking file sizes after eager autocommit already returned. #38 must add
-explicit local execution-limit options and quota accounting to support that
-profile. Embedded defaults need not inherit network limits. Expiry/limits never
+The exporter reserves capacity before executing SQL and returns it for a
+command or error. Commit, rollback, close and lease controls bypass the ordinary
+handler limit so queued work cannot block cleanup. `GrpcExporter::service()`
+applies the configured request cap to the gRPC payload before Protobuf decoding.
+Custom profiles reserve at least 256 bytes for messages and 64 bytes each for
+requests and pages so control messages and terminal errors fit.
+
+The binary uses `LocalEngine::with_limits` to enforce temporary-file quotas during
+production. Embedded `LocalEngine::new` leaves those quotas disabled. Expiry/limits never
 produce a successful EOF or silently truncate a result. Metadata can be available
 while a later oversized row still fails delivery; that error does not undo an
 already completed autocommit.
@@ -368,8 +374,8 @@ optimizer/cost-based resource isolation layer.
 Default bind is `127.0.0.1:50051`, with plaintext development mode on loopback.
 Non-loopback binding requires TLS and configured authentication. Use Tonic's
 Rustls integration and verified server names/trust roots; no custom TLS or crypto.
-Initial authentication is a configured bearer token loaded from a file and mapped
-to a principal, checked for every RPC. Never put credentials in command-line URLs
+Each line in the configured token file identifies a principal. The exporter
+checks the bearer token for every RPC. Never put credentials in command-line URLs
 or logs. A shared token grants the configured database's supported operations;
 per-table authorization, multi-tenant hosting, public anonymous service, gRPC-Web
 and hot credential rotation are deferred. TLS identity and SQL authorization are
@@ -383,7 +389,7 @@ worker counts and budgets. `GrpcExporter<E>` is reusable independently of the
 binary so an embedding application can export its existing configured engine.
 The generic exporter enforces transport/session/result limits; the concrete local
 engine supplies spool budgets. File mode opens an existing database by default;
-creation is an explicit `create_new` action, never silent initialization of a bad
+creation is an explicit `--create-new` action, never silent initialization of a bad
 or missing file. Memory mode is explicitly ephemeral.
 
 ## Worked cases and implementation sequence
@@ -423,22 +429,24 @@ or missing file. Memory mode is explicitly ephemeral.
 | Authentication/TLS | Wrong/missing credentials before SQL, principal B denied access to A's session/results including renew/release/cancel, expired handles, non-loopback plaintext startup rejection and normal TLS trust/name validation. |
 | SQL parity | Run the shared SQL contract through an exporter/server/client over memory and file storage, including typed parameters, errors, constraints, NULLs, transaction abort/drop and result snapshots; test scalar transport and full execution separately. |
 
-Use injected clocks, cancellation gates and response-drop hooks for determinism.
-Network tests bind an OS-assigned loopback port. Existing local tests remain
-regressions, not evidence that the unimplemented network path already works.
+Tests use controlled clocks, cancellation gates and response-drop hooks.
+Network tests bind an OS-assigned loopback port. The
+[compatibility test](../../server/tests/compatibility.rs) runs the same
+[SQL and key/index contracts](../../engine/tests/common/sql.rs) through both
+server backends and compares their results with embedded execution.
 
 | Issue | Concrete delivery under this design |
 | --- | --- |
 | #36 | Implemented the schema, runtime-independent Prost codec, validation and generated Tonic stubs. Tests cover compatibility, malformed inputs, limits, scalar round trips, session checks and in-process RPC framing. |
 | #37 | Implemented generic connector/session adapters, confirmed rollback, guard cleanup, JSON Lines tests and the default gRPC client. [Session tests](../../grpc/tests/session.rs) and the [loopback test](../../grpc/tests/connector.rs) cover the connector against scripted peers. |
-| #38 | Build reusable exporter/session/result workers and the standalone Tokio binary. Add execution budgets, control cancellation, leases, authentication/TLS, configuration and graceful shutdown; prove owner progress under queued begins and slow result consumers. |
-| #39 | Integrate the gRPC client with the real exporter. Verify deadlines, authentication, lease expiry, cancellation, paging and uncertain transaction outcomes with live database sessions. |
-| #40 | Ship embedded-exporter/server/client examples and run the shared SQL suite remotely over both providers, plus malformed/oversized frames, cancellation, retry suppression, paging replay, lease expiry, TLS/auth and shutdown tests. |
+| #38 | [Standalone server](../../server/README.md), reusable session and result workers, execution budgets, cancellation, leases, authentication, TLS and graceful shutdown. |
+| #39 | The client uses the real exporter. [Exporter tests](../../grpc/tests/exporter.rs) cover paging, admission, expiry and cancellation. [Process tests](../../server/tests/standalone.rs) cover SQL sessions, authentication, TLS and restart. |
+| #40 | [Examples](../../server/examples/), shared SQL contracts over both providers, [framing tests](../../grpc/tests/bindings.rs) and [lost commit confirmation](../../server/tests/commit_loss.rs) across a file restart. |
 
 Run the wire contract tests from the repository root. The protocol build script
 uses a bundled compiler. The transport build script reads the resulting descriptor
 and imports the protocol crate's message types directly.
 
 ```sh
-cargo test --locked -p database-protocol -p remote-engine -p database-grpc
+cargo test --locked -p database-protocol -p remote-engine -p database-grpc -p database-server
 ```

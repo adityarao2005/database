@@ -1,5 +1,14 @@
 
-# Concurrency Mechanisms to be implemented
+# Concurrency mechanisms
+
+The selected local baseline is exclusive serial transactions, implemented by
+both bundled providers. See the [#29 transaction and recovery design](transactions_recovery.md)
+for the isolation contract, lock order, cancellation behavior and remaining
+multi-session verification. The descriptions below are historical alternatives,
+not additional supported modes. In particular, releasing read locks early does
+not implement two-phase locking; the 2PL sketch below would need revision before
+being selected.
+
 
 ## Serial Transactions
 

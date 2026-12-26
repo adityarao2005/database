@@ -492,8 +492,10 @@ pub mod rows {
 /// unusable; they do not establish whether a commit persisted. Recoverable operation
 /// errors leave the prior logical transaction state unchanged and usable. Fatal
 /// errors (`StorageError::aborts_transaction`) forbid further work except cleanup.
-/// The engine must apply that classification when execution is implemented.
-/// Multi-operation statement recovery is separate.
+/// Local SQL execution aborts an explicit transaction on every statement error;
+/// direct storage callers must honor the fatal-error classification themselves,
+/// and providers must enforce their abort/cleanup contract. Multi-operation SQL
+/// statement-only recovery remains unsupported.
 #[async_trait]
 pub trait Transaction<SM: StorageManager>:
     CatalogRead<SM> + SchemaWrite<SM> + RowRead<SM> + RowWrite<SM>

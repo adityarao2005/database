@@ -5,6 +5,8 @@ broader design for creation inputs, supported alterations, error recovery,
 constraint/index independence, and deferred expressions/views. Diagrams and
 unimplemented features below remain architectural targets.
 
+The [transaction and recovery design](transactions_recovery.md) records the #29
+baseline and takes precedence for isolation, lock ordering and cancellation.
 The following class diagram describes the domain model for the local SQL engine.
 
 ```mermaid

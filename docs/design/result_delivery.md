@@ -64,9 +64,14 @@ The public RowSet validates row widths, yields a terminal error once, releases
 its source on error/EOF, and never polls after termination. A cancelled pending
 poll leaves the source owned by RowSet. Explicit close/drop cancels the source
 immediately. Delivery I/O errors propagate as RowStreamError and mark the
-originating explicit transaction aborted if it is still active. A transaction
-generation marker prevents old results from aborting a later transaction.
-Delivery failures after commit cannot retroactively undo committed work.
+originating explicit transaction for abort on the next session operation. A
+transaction generation marker prevents old results from aborting a later
+transaction. As selected in the [#29 design](transactions_recovery.md), commit's
+final failure-flag observation before provider ownership transfer is the cutoff:
+a failure observed there aborts and rolls back; a later signal cannot veto that
+commit, even while confirmation is pending. Tests for both sides of this cutoff
+remain part of #31. Delivery failures after commit cannot retroactively undo
+committed work.
 
 ## Validation
 

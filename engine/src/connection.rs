@@ -27,19 +27,21 @@ pub trait Executable: Send {
 
 /// Backend implementation of one logical database session.
 ///
-/// Commit and rollback must start or enqueue their operation synchronously.
-/// Dropping the returned completion must not cancel that operation. Backends must
-/// serialize subsequent work behind pending cleanup and invalidate sessions whose
-/// state cannot be recovered. Cancellation of transaction startup must also leave
-/// the session safe to reuse, or unusable. These requirements are not enforced by
-/// the wrapper types.
+/// Commit is awaited; backend rollback is synchronous. Constructing an async
+/// begin/commit future does not start it. Once a polled commit takes ownership,
+/// cancellation must either finish safely or discard unpublished work and release
+/// resources; it must not leave a reusable session with uncertain state. Backends
+/// serialize subsequent work behind any pending cleanup, or invalidate the session.
+/// Cancellation of startup must likewise leave no untracked transaction/resources.
+/// The wrappers do not schedule independent work or enforce provider cleanup.
 #[async_trait]
 pub trait ConnectionHandle: Executable {
     /// Starts a transaction, returning a backend error if startup fails.
     async fn begin_transaction(&mut self) -> Result<(), TransactionError>;
-    /// Triggers commit and returns an observer of its eventual result.
+    /// Commits the active transaction, awaiting the backend result.
+    /// Cancellation after ownership transfer must preserve the cleanup contract.
     async fn commit_transaction(&mut self) -> Result<(), TransactionError>;
-    /// Triggers rollback and returns an observer of its eventual result. Must be synchronous.
+    /// Rolls back the active transaction synchronously, returning its outcome.
     fn rollback_transaction(&mut self) -> Result<(), TransactionError>;
 }
 
@@ -88,8 +90,9 @@ impl<H: ConnectionHandle> Executable for Connection<'_, H> {
 
 /// An exclusive transaction guard created by [`Connection::begin_transaction`].
 ///
-/// Commit and rollback consume the guard. Dropping an unfinished guard triggers
-/// rollback without waiting for it; the backend owns subsequent cleanup.
+/// Commit and rollback consume the guard. Dropping an unfinished guard invokes
+/// synchronous backend rollback; backends own resource cleanup and session safety.
+/// Rollback failures during drop cannot be returned to the caller.
 ///
 /// A live transaction prevents other operations on the connection:
 ///
@@ -113,7 +116,7 @@ impl<H: ConnectionHandle> Executable for Connection<'_, H> {
 /// ```
 pub struct Transaction<'conn, H: ConnectionHandle> {
     handle: &'conn mut H,
-    // True once completion responsibility has transferred to the backend.
+    // True after commit cleanup responsibility transfers, or rollback returns.
     finished: bool,
 }
 
@@ -136,26 +139,30 @@ impl<'conn, H: ConnectionHandle> Transaction<'conn, H> {
         }
     }
 
-    /// Triggers commit, consumes the guard, and waits for completion.
+    /// Consumes the guard and awaits backend commit.
     ///
-    /// Cancelling the wait after commit is triggered does not cancel commit or
-    /// trigger a second rollback. Backend execution remains independent.
+    /// Dropping this future before polling drops the unfinished guard and requests
+    /// rollback. Once polled, cleanup responsibility transfers to the backend;
+    /// cancellation does not trigger a second rollback from this guard. The backend
+    /// must finish safely or discard unpublished work and protect session reuse.
+    /// Lack of confirmation does not establish whether a commit persisted.
     ///
     /// # Errors
-    /// Returns a backend error or an error if the completion sender disappears.
+    /// Returns a backend transaction error; the commit outcome may be uncertain.
     pub async fn commit(mut self) -> Result<(), TransactionError> {
         // Once polled, commit transfers completion responsibility to the backend.
-        // Cancelling its wait must not trigger rollback from this guard's Drop.
+        // Cancelling the wait must not trigger rollback from this guard's Drop.
         self.finished = true;
         self.handle.commit_transaction().await
     }
 
-    /// Triggers rollback, consumes the guard, and waits for completion.
+    /// Consumes the guard and invokes synchronous backend rollback when polled.
     ///
-    /// Cancelling the wait after rollback is triggered does not cancel rollback.
+    /// Dropping this future before polling also drops the unfinished guard and
+    /// requests rollback. The backend call has no async suspension point.
     ///
     /// # Errors
-    /// Returns a backend error or an error if the completion sender disappears.
+    /// Returns a backend transaction error if rollback fails.
     pub async fn rollback(mut self) -> Result<(), TransactionError> {
         let value = self.handle.rollback_transaction();
         self.finished = true;

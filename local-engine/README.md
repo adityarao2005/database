@@ -8,6 +8,8 @@ Storage managers expose a concrete transaction type. Connections can retain it
 across statements; commit and rollback consume it. Any statement failure leaves
 an explicit transaction aborted and requiring rollback. Autocommit failures roll
 back before the session can be reused.
+See the [#29 design](../docs/design/transactions_recovery.md) for the selected
+serial isolation, cancellation/cleanup rules and remaining verification.
 
 SQL preparation uses `sqlparser` and returns engine-owned statements through
 `query::prepare_query`. `query::prepare_query_with_catalog` additionally validates

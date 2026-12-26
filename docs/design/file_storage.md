@@ -7,6 +7,10 @@ local engine. The first version supports tables, renames, batched row CRUD,
 NOT NULL, primary keys, unique constraints and user-visible indexes. Views,
 foreign keys and checks return explicit unsupported-operation errors.
 
+The [#29 transaction and recovery design](transactions_recovery.md) defines the
+shared isolation, cancellation and lock-order baseline and tracks remaining
+#30–#33 verification. This document owns the file format and crash model.
+
 ## Pages, catalog and cache
 
 Files contain fixed 4096-byte pages, little-endian fields, explicit magic/version

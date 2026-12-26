@@ -17,6 +17,10 @@ errors live in `helpers::errors`. Borrowing row streams
 from their executing session and a fallible explicit connection-close API remain
 future work. Generate the Rust API reference with `cargo doc --workspace --no-deps`.
 
+The [transaction, recovery and concurrent-session design](./transactions_recovery.md)
+records the #29 review baseline, current implementation evidence and remaining
+#30–#33 verification. It takes precedence over older concurrency sketches.
+
 ## Interaction between User and Database
 
 The user can interact with the database as shown below:
@@ -180,31 +184,25 @@ be managed by the backend; a session whose cleanup fails must not be reused.
 
 ### Completion and cleanup
 
-`ConnectionHandle::commit_transaction` and `rollback_transaction` are synchronous
-trigger methods returning `Completion`. Calling them must start or enqueue work
-immediately. The completion wraps a `futures_channel::oneshot` receiver carrying
-`Result<(), TransactionError>`; `wait(self)` asynchronously observes that result without
-requiring Tokio. The channel does not execute or schedule the operation.
+`ConnectionHandle::commit_transaction` is async and returns
+`Result<(), TransactionError>`; `rollback_transaction` is synchronous and returns
+the same result type. Public consuming `Transaction::commit` and `rollback` are
+both async. There is no separate `Completion` return type in the current API.
 
-The transaction sets its internal `finished` flag after triggering the operation
-and before awaiting it. This flag means cleanup responsibility has transferred to
-the backend. Cancelling that wait must not cancel the operation or cause the guard
-to trigger rollback again. Dropping an unfinished guard triggers rollback and
-discards its completion receiver.
+An unpolled public completion future owns an unfinished transaction guard;
+dropping that future invokes rollback. Once commit is polled, the guard sets its
+`finished` flag before awaiting the backend so it cannot trigger duplicate cleanup.
+The local backend removes its provider transaction and marks the session unusable
+before awaiting commit. Success restores idle; a failed or cancelled provider
+commit leaves the session unusable, with the outcome potentially uncertain.
 
-Backend implementations must:
-
-- Continue triggered work when the completion receiver is dropped.
-- Serialize later session operations behind pending transaction completion.
-- Record failures independently of result delivery, invalidating a session when
-  its state cannot be recovered.
-- Handle cancellation during `begin_transaction`, when no guard has yet been
-  returned, without leaving an untracked active transaction.
-- Handle trigger/enqueue failure synchronously by leaving the session safe or
-  unusable; the current trigger signatures have no separate enqueue-error result.
-
-If the completion sender disappears, `wait` returns `TransactionError::CompletionLost`.
-That indicates loss of confirmation, not a known commit or rollback outcome.
+The two local providers currently finish commit in a single synchronous poll.
+A future provider that suspends must arrange safe completion or discard
+unpublished work and release resources when cancelled. The generic wrapper does
+not create independent work or a background scheduler. A backend may use
+completion channels internally; loss of confirmation must not be interpreted as
+a known rollback. See the [#29 design](./transactions_recovery.md) for the state,
+cancellation and provider contracts and remaining verification.
 
 `Connection::drop` drops the owned backend handle; the current
 `ConnectionHandle` trait has no separate close hook. A live public transaction
@@ -252,8 +250,8 @@ Variants are non-exhaustive so new failure categories can be added. Backend
 messages supply context; callers should match variants rather than parse text.
 Connection loss can occur after session establishment, so execution and transaction
 errors include it too. `TransactionError::CompletionLost` means confirmation was
-lost, not that commit or rollback definitely failed. Dropped completions still
-require backends to record failures and protect subsequent session use.
+lost, not that commit or rollback definitely failed. Backends must preserve
+session safety when a started commit future is dropped.
 
 
 Borrowed live streams remain a possible future API. The implemented local RowSet
@@ -292,7 +290,8 @@ requiring an async runtime. The mock is not a SQL parser or a storage/isolation 
 
 Helper unit tests cover value delivery, ordered metadata, duplicate and missing
 column names, row-width errors, terminal stream failures, empty results, bounded
-channel behavior, cancelled row waits, and completion delivery. Compile-fail
+channel behavior and cancelled row waits. The API mock covers completion
+confirmation separately. Compile-fail
 Rustdoc examples check engine/client lifetimes, exclusive transaction borrowing,
 and transaction consumption. Run all of them with `cargo test --workspace`.
 

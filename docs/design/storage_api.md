@@ -220,7 +220,12 @@ classification/diagnostics, and lookup shape/capability validation using mocks.
 Provider suites additionally exercise clean persistence, interrupted-commit
 recovery, operation rollback, SQL statement atomicity and resource cleanup.
 Injected write/publication failures cover some I/O failure paths; exhaustive disk
-exhaustion and multi-session constraint/isolation schedules remain follow-up work.
+exhaustion remains follow-up work. The shared
+[isolation suite](../../file-storage/tests/isolation.rs) verifies multi-session
+read/write ordering, absent-key uniqueness, atomic catalog/index publication,
+snapshot stability, waiter cancellation and database boundaries on both providers.
+The selected model holds exclusive transaction-wide database exclusion; waiting
+is not an optimistic conflict and does not trigger an automatic retry.
 The [#29 evidence table](transactions_recovery.md#evidence-and-required-follow-up)
 separates existing tests from remaining #30–#33 verification.
 

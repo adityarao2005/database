@@ -74,3 +74,6 @@ rejection, constraint/index atomicity, index access page reads, commit fault
 injection and subprocess interruption/recovery. The shared
 [transaction lifecycle suite](tests/transaction_lifecycle.rs) verifies cancellation,
 guard cleanup, waiter progress and file-lock release with both real providers.
+The [isolation suite](tests/isolation.rs) verifies serial read/write schedules,
+uniqueness races, atomic schema/index changes, stable cursors, cancelled waiters,
+independent databases, cloned managers and cross-thread session ordering.

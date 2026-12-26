@@ -475,31 +475,36 @@ The DQL planning path in the interaction diagram is also reused by mutations
 such as `UPDATE ... WHERE`, `DELETE ... WHERE`, and `INSERT ... SELECT`; it is
 shown once to avoid repeating that pipeline.
 
-### Contracts still to settle before implementation
+### Current contracts and deferred decisions
 
-The interfaces above specify intended behavior but leave the following choices
-open. These must not be silently selected by individual storage providers:
+The [storage API](storage_api.md) and [transaction design](transactions_recovery.md)
+record the implemented decisions below. Deferred features still need an explicit
+contract before being implemented by a provider.
 
-- **Isolation and constraint protection:** choose the minimum isolation contract
-  for engine validation, including protection of absent-key checks and foreign-key
-  checks. Atomic writes alone do not prevent concurrent constraint violations.
-- **Identifier rules:** SQL preparation folds unquoted names to lowercase and
-  preserves double-quoted names, using exact storage lookups. Index names use a separate database-wide namespace, resolved by
-  `CatalogRead::resolve_index`; constraint names are scoped to a table.
-- **Index comparison:** specify key ordering, NULL ordering and uniqueness,
-  string comparison, and whether prefix bounds are supported. Composite keys alone
-  do not define how ranges compare.
-- **Creation inputs:** define how columns and constraints inside one create-table
-  request reference each other before persistent IDs are assigned, and how the
-  engine obtains the assigned IDs afterward. Temporary request-local references
-  are one option; parser AST nodes must not cross the storage interface.
-- **DDL coordination:** define the exact protocol by which engine-side validation
-  and provider-side alterations share concurrency protection, including how
-  evaluated default values reach storage when existing rows need backfilling.
-- **View replacement:** define output compatibility precisely, including column
-  identities, names, order, and types, before implementing `replace_view`.
-- **Internal cursors:** choose streaming, borrowing, and cancellation rules for
-  storage scans, including whether writes may occur while a cursor is live.
+- **Isolation and constraint protection:** both bundled providers use exclusive
+  transaction-wide database exclusion, including reads, catalog validation and
+  writes. The [#32 suite](../../file-storage/tests/isolation.rs) verifies serial
+  schedules and absent-key uniqueness. Foreign keys remain unsupported.
+- **Identifier rules:** SQL preparation folds unquoted identifiers to lowercase
+  and preserves double-quoted names. Index names have a separate database-wide
+  namespace; constraint names are scoped to a table.
+- **Index comparison:** `IndexSearch` supports full keys and ordered prefix/range
+  bounds with the types, comparison and NULL restrictions in the storage API.
+  Primary/unique keys and independent user-visible indexes enforce their own
+  guarantees; dropping an index does not remove a table key.
+- **Creation inputs:** storage assigns table/column IDs through `create_table`;
+  the engine reads those IDs and creates constraints in the same transaction.
+  Parser AST nodes never enter storage. A failed SQL statement aborts its explicit
+  transaction or rolls back autocommit.
+- **DDL coordination:** supported table/index changes share the same protected
+  catalog/row snapshot and commit boundary. Backfill/default evaluation still
+  needs a contract before expanding ALTER TABLE.
+- **View replacement:** output compatibility, column identities and dependencies
+  remain to be designed before implementing executable views.
+- **Internal cursors:** raw scans/lookups own snapshots and can outlive the
+  transaction, including subsequent writes or table drop. They do not retain
+  transaction exclusion; file cursors do retain the pool/file lock until dropped.
+  Public results follow the [result delivery](result_delivery.md) contract.
 
 `QueryManager` in the diagram currently denotes the preparation/planning component;
 its concrete API and the division between catalog validation and plan construction

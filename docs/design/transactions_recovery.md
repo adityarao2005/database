@@ -26,9 +26,9 @@ The baseline retains the existing public method signatures.
 | Results | Owned statement snapshots, spooled before autocommit completes. | Live borrowed streams hold transactions open and change API lifetimes; background producers require cancellation and scheduling machinery. |
 
 The selected isolation guarantee is serializable execution within one manager.
-The mechanism is implemented; the anomaly and scheduling suite in #32 remains
-required evidence. This is not a claim of concurrent readers, fairness, bounded
-waits, or a formally verified isolation implementation.
+The mechanism and shared #32 schedule suite are implemented for both bundled
+providers. The tests exercise the cases below; they do not establish concurrent
+readers, fairness, bounded waits or a formal proof for every possible workload.
 
 ## Ownership and API boundaries
 
@@ -186,8 +186,10 @@ begin through commit/rollback determines the serial schedule. A waiting begin
 reads its base only after acquiring the mutex, so it sees the preceding committed
 state rather than a snapshot from when its future was constructed. This prevents
 dirty reads/writes, nonrepeatable reads, phantoms and lost updates between
-transactions on that manager. #32 must demonstrate these cases with controlled
-schedules before advertising completed isolation verification.
+transactions on that manager. The #32 suite in
+`file-storage/tests/isolation.rs` verifies controlled read/write, predicate and
+constraint schedules against both real providers, including sessions driven on
+different threads.
 
 No FIFO acquisition, deadlock detector, timeout or automatic retry is promised.
 An application that awaits session B's begin while retaining session A's
@@ -195,12 +197,49 @@ transaction can wait forever if it never drives A to completion. Transactions
 across different databases can also create caller-level lock cycles; multi-
 database atomicity is unsupported. Release/finish the owner and poll waiters
 concurrently. Cancelling a waiting begin must not prevent a later waiter from
-acquiring the released database. #32 must test this without timing sleeps.
+acquiring the released database. The lifecycle and isolation suites check this
+using explicit polls and registered wakers, without timing sleeps or an assumed
+order among surviving waiters.
 
 Public `RowSet` snapshots do not extend the transaction interval. Raw file storage
 cursors can keep the OS file lock alive after transaction/manager destruction,
 but cannot retain the transaction mutex. Those cursors continue to read their
 captured row directory and immutable pages, not a new transaction's mutable state.
+
+### Verified schedules and retry policy (#32)
+
+`file-storage/tests/isolation.rs` runs the same logical contracts on memory and
+file storage with a two-frame file cache. All assertions follow controlled
+acquisition/release steps; cross-thread tests use channel handshakes. The tests
+do not use timing delays or assume FIFO acquisition.
+
+| Schedule | Verified observation |
+| --- | --- |
+| A updates/inserts/deletes while B reads | B remains pending until A ends; commit exposes all changes, rollback/drop exposes none. |
+| A repeatedly reads a row, absent key and indexed/scanned predicate while writers wait | Reads stay unchanged and no phantom appears; later transactions see the committed updates and insert. |
+| A changes a balance while B queues a relative update | B uses the committed balance after acquisition, preserving both updates; rollback/drop discard A's change. |
+| Two predicate-based decisions would permit write skew with stale snapshots | The second transaction sees the first decision's committed predicate and preserves the application invariant. |
+| Two sessions compete for an absent unique key | The waiter succeeds after owner rollback, or receives a constraint violation after owner commit; no duplicate key or implicit retry appears. |
+| Create/rename/replace/drop catalog objects with another transaction waiting | Rows, constraints, names, stable column/row IDs and index entries become visible together or roll back together; table drop removes owned indexes. |
+| Old raw scan/index cursors and public row sets survive later writes | Captured values/metadata remain stable without holding transaction exclusion, including after table drop. |
+| One queued begin is cancelled with two survivors | The cancelled session stays unusable; a surviving waiter is notified and both progress under a valid serial order. |
+| Independent databases, cloned file managers and cross-thread sessions | Independent databases do not block or share names/data; clones share exclusion; competing opens fail the file lock; threaded updates see the preceding commit. |
+
+Waiting for the database mutex is normal backpressure: it returns `Pending`, not
+an optimistic serialization conflict, and has no built-in timeout. There is no
+logical row-lock deadlock or upgrade cycle inside this single-lock model. Caller
+wait cycles and multi-database cycles remain possible as described above; there
+is no automatic deadlock detection, victim selection or transaction retry.
+
+A uniqueness violation is a constraint error, not permission to retry blindly.
+Autocommit has rolled the failed statement back before allowing session reuse.
+An explicit SQL transaction must roll back before starting a new transaction and
+re-evaluating its reads/decisions. Direct storage-operation recoverability follows
+`StorageError::aborts_transaction()`, as distinct from the SQL abort policy.
+After cancelled startup, retry on a fresh session; after an uncertain commit,
+reconcile its outcome before retrying a write. Physical busy/I/O failures follow
+the transaction/manager rules above. Neither the engine nor storage transparently
+replays a mutation.
 
 ## File commit, recovery and format policy
 
@@ -294,7 +333,7 @@ or that process-exit tests establish all power-loss behavior.
 | Statement errors/cancellation | `local-engine/src/execution_tests.rs` covers both delivery-error/commit orderings and counts provider destruction to detect duplicate cleanup. `transaction_lifecycle.rs` cancels real scans/sorts in autocommit and explicit transactions. File unit tests cover fatal write/scan/index/validation errors, old cursor flags, manager poisoning and public failed-commit cleanup/reopen. | Full disk-exhaustion and device-failure coverage remain separate reliability work; tests inject representative errors rather than simulate every filesystem. |
 | Recovery | `file-storage/src/tests.rs` exits a child during private writes and before/during/after root publication, reopens and commits again; file contracts check corrupt/unsupported files and cross-process locking. | #30: review every publication fault boundary and legacy-format policy against this design; retain explicit limits on physical failure coverage. |
 | Indexes | `file-storage/tests/contracts.rs` shares key/index, scalar, bound and snapshot tests across providers, tests reopen and compares indexed reads with a scan. | #33: crash-recover a transaction that changes rows, index definitions and keys together; verify recovered lookup/scan equivalence and uniqueness. |
-| Isolation | Both providers hold one database mutex for the transaction; file tests reject competing opens. Lifecycle tests verify waiter cancellation, owner cleanup and pending schema/row rollback across sessions. | #32: complete deterministic anomaly schedules for repeated/predicate reads, read/write and write/write ordering, and schema/index visibility on both providers. |
+| Isolation | `file-storage/tests/isolation.rs` verifies dirty reads/writes, repeated/predicate reads, write skew, absent-key uniqueness, atomic catalog/index visibility, stable cursors, multiple waiters, separate databases, cloned managers and cross-thread ordering on real providers. | New providers or concurrency models must supply equivalent evidence; these schedules are not a formal proof or a fairness/latency guarantee. |
 
 [#31](https://github.com/adityarao2005/database/issues/31) retains awaited commit
 and synchronous backend rollback. Its implementation now enforces file-provider
@@ -306,13 +345,13 @@ session usability, transaction abort and manager poisoning; reopened file conten
 also demonstrate that lost confirmation does not imply rollback. Future detached
 workers still need a separate ownership/shutdown/ordering design.
 
-[#32](https://github.com/adityarao2005/database/issues/32) verifies the chosen serial
-model rather than implementing MVCC. Use explicit polls, barriers and event logs;
-prove a waiter is pending while the owner is active, then release the owner and
-prove progress. Do not depend on sleeps or unspecified waiter order. Cover
-read/write and write/write schedules, repeated/predicate reads, transactional
-DDL/index visibility, owner drop/rollback, cancelled waiters and independent
-managers. Run the same contract for memory and file storage.
+[#32](https://github.com/adityarao2005/database/issues/32) verifies the implemented
+serial model through the shared schedules above. Its tests use explicit polls,
+registered-waker notifications and cross-thread handshakes, rather than sleeps or
+an assumed waiter order. Pending acquisition, constraint failure, cancelled
+startup and uncertain completion have distinct retry/cleanup rules. The tests
+extend #31 cleanup coverage to anomaly and catalog/index consistency checks; they
+do not introduce MVCC, concurrent readers or a background scheduler.
 
 [#30](https://github.com/adityarao2005/database/issues/30) and
 [#33](https://github.com/adityarao2005/database/issues/33) require the remaining

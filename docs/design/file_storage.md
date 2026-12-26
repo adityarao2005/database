@@ -68,6 +68,16 @@ lock alive until dropped.
 
 ## Open, locks and durability limits
 
+The [#32 isolation suite](../../file-storage/tests/isolation.rs) verifies the
+transaction-wide serial model against both memory and file providers. Queued
+sessions observe committed catalog/row/index state only after acquiring exclusion;
+read-only transactions also block writers. File-manager clones share that
+exclusion even through different engines, while separate files are independent.
+The tests include rollback/drop, multiple waiter cancellation, cross-thread
+updates and old cursors across later writes/table drop. There is no FIFO, timeout,
+concurrent-reader or automatic-retry promise; see the
+[retry policy](transactions_recovery.md#verified-schedules-and-retry-policy-32).
+
 `create` uses create_new and never overwrites a file. `open` requires an existing,
 valid database and validates catalog and referenced row chains. Both acquire an
 exclusive OS file lock for the lifetime of the manager/transactions/cursors.

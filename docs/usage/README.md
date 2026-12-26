@@ -64,6 +64,17 @@ an explicit transaction aborted and requiring rollback; dropping an unfinished
 guard requests rollback. Autocommit failures roll back before session reuse.
 Connections release resources on drop; there is no explicit fallible close API.
 
+Both bundled local providers use serializable execution by holding one database
+lock for the entire transaction, including reads. Other sessions wait for its
+commit, rollback or drop; long-lived/read-only transactions block writers too.
+Drive the owning transaction to completion before awaiting another session's
+blocked acquisition on the same task. There is no FIFO, built-in timeout,
+deadlock detection or automatic retry. After cancelled startup, open a fresh
+session; reconcile an uncertain commit before retrying a write. See the
+[isolation and retry policy](../design/transactions_recovery.md#verified-schedules-and-retry-policy-32)
+for the tested schedules and limits. Independent databases have independent locks;
+file-manager clones share one database's lock.
+
 Parameters remain separate from SQL. Use either `?` in source order or contiguous
 numbered `$1`, `$2`, ... parameters, which may repeat. Styles cannot mix. Scalar
 values use `Value`, including `Value::Null`. Values cannot stand in for identifiers.

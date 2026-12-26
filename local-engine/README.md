@@ -14,6 +14,12 @@ serial isolation, cancellation/cleanup rules and remaining verification. The
 real memory/file providers; local execution tests cover delivery failures before
 and after commit ownership transfer without duplicate cleanup.
 
+Both bundled providers serialize entire transactions, including reads and catalog
+preparation. The [#32 isolation suite](../file-storage/tests/isolation.rs) verifies
+controlled multi-session anomalies, transactional schema/index visibility,
+snapshots, waiter progress and cross-thread ordering. Waiting has no built-in
+timeout, fairness or automatic-retry guarantee.
+
 SQL preparation uses `sqlparser` and returns engine-owned statements through
 `query::prepare_query`. `query::prepare_query_with_catalog` additionally validates
 DQL/DML relation and column names through the active storage transaction. Call

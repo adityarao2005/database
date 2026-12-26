@@ -120,7 +120,10 @@ cancellation, including recoverable storage-operation errors. Rollback accepts
 active and aborted transactions, preserves idle/unusable states on invalid calls,
 and restores idle only after cleanup succeeds. Committing an aborted transaction
 rolls it back and returns an error. See the [#29 design](transactions_recovery.md)
-for current API signatures, evidence and remaining provider verification.
+for current API signatures, evidence and remaining verification. File transactions
+latch fatal operation and raw-cursor errors; a subsequent consuming commit rejects
+and discards their pending work. Busy-pool aborts allow a fresh transaction after
+cleanup, whereas I/O-poisoned managers require reopening.
 
 ### Statements composed of several operations
 

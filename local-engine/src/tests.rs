@@ -43,6 +43,8 @@ struct MockStorage {
     begins: AtomicUsize,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
+    commit_ready: Option<Arc<AtomicBool>>,
+    transactions_dropped: Arc<AtomicUsize>,
 }
 struct MockTx {
     commit: Outcome,
@@ -54,7 +56,15 @@ struct MockTx {
     scans_dropped: Arc<AtomicUsize>,
     commits: Arc<AtomicUsize>,
     rollbacks: Arc<AtomicUsize>,
+    commit_ready: Option<Arc<AtomicBool>>,
+    transactions_dropped: Arc<AtomicUsize>,
 }
+impl Drop for MockTx {
+    fn drop(&mut self) {
+        self.transactions_dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 fn failure() -> TransactionError {
     TransactionError::Backend("injected failure".into())
 }
@@ -84,6 +94,8 @@ impl StorageManager for MockStorage {
             scans_dropped: self.scans_dropped.clone(),
             commits: self.commits.clone(),
             rollbacks: self.rollbacks.clone(),
+            commit_ready: self.commit_ready.clone(),
+            transactions_dropped: self.transactions_dropped.clone(),
         })
     }
 }
@@ -270,6 +282,17 @@ impl RowWrite<MockStorage> for MockTx {
 impl Transaction<MockStorage> for MockTx {
     async fn commit(self) -> Result<(), TransactionError> {
         self.commits.fetch_add(1, Ordering::SeqCst);
+        if let Some(ready) = &self.commit_ready {
+            // Tests explicitly poll the observer again after opening this gate.
+            std::future::poll_fn(|_| {
+                if ready.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
         match self.commit {
             Outcome::Success => Ok(()),
             Outcome::Error => Err(failure()),

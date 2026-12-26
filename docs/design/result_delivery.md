@@ -69,9 +69,11 @@ transaction generation marker prevents old results from aborting a later
 transaction. As selected in the [#29 design](transactions_recovery.md), commit's
 final failure-flag observation before provider ownership transfer is the cutoff:
 a failure observed there aborts and rolls back; a later signal cannot veto that
-commit, even while confirmation is pending. Tests for both sides of this cutoff
-remain part of #31. Delivery failures after commit cannot retroactively undo
-committed work.
+commit, even while confirmation is pending. Local execution tests cover both sides
+of this cutoff, including pending success, failure and cancellation without
+repeated cleanup. Shared real-provider lifecycle tests additionally cancel scan
+and sort production in both autocommit and explicit transactions. Delivery
+failures after commit cannot retroactively undo committed work.
 
 ## Validation
 

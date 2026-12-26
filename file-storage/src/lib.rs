@@ -15,7 +15,10 @@ use std::{
     fs::{OpenOptions, TryLockError},
     io,
     path::Path,
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type SharedPool = Arc<SyncMutex<BufferPool>>;
@@ -45,6 +48,7 @@ pub struct FileTransaction {
     catalog: Catalog,
     pool: SharedPool,
     dirty: bool,
+    aborted: Arc<AtomicBool>,
 }
 
 impl FileStorageManager {
@@ -130,8 +134,12 @@ impl FileStorageManager {
             };
             let mut catalog = codec::decode_catalog(&pool.read(blob, CATALOG)?)?;
             for table in catalog.tables.values() {
-                validate_table(table, |blob| codec::decode_row(&pool.read(blob, ROW)?))
-                    .map_err(|e| buffer::corrupt(e.to_string()))?;
+                validate_table(table, |blob| {
+                    pool.read(blob, ROW)
+                        .and_then(|bytes| codec::decode_row(&bytes))
+                        .map_err(storage_io)
+                })
+                .map_err(|e| buffer::corrupt(e.to_string()))?;
             }
             for index in catalog.indexes.values_mut() {
                 let table = &catalog.tables[&index.table_id];
@@ -186,6 +194,7 @@ impl StorageManager for FileStorageManager {
             guard,
             pool: self.pool.clone(),
             dirty: false,
+            aborted: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -193,6 +202,11 @@ impl StorageManager for FileStorageManager {
 #[async_trait]
 impl Transaction<FileStorageManager> for FileTransaction {
     async fn commit(mut self) -> Result<(), TransactionError> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err(TransactionError::InvalidState(
+                "Transaction aborted; changes discarded".into(),
+            ));
+        }
         self.healthy()
             .map_err(|e| TransactionError::ConnectionLost(e.to_string()))?;
         if !self.dirty {
@@ -205,7 +219,7 @@ impl Transaction<FileStorageManager> for FileTransaction {
             .generation
             .checked_add(1)
             .ok_or_else(|| TransactionError::Backend("generation overflow".into()))?;
-        with_pool(&self.pool, |pool| {
+        self.with_pool(|pool| {
             let blob = pool.append(&bytes, CATALOG)?;
             pool.flush()?;
             pool.publish(generation, blob, generation % 2)
@@ -234,7 +248,13 @@ fn with_pool<T>(
     let mut pool = pool
         .lock()
         .map_err(|_| StorageError::Unusable("page pool mutex poisoned".into()))?;
-    let result = operation(&mut pool);
+    pool_operation(&mut pool, operation)
+}
+fn pool_operation<T>(
+    pool: &mut BufferPool,
+    operation: impl FnOnce(&mut BufferPool) -> io::Result<T>,
+) -> Result<T, StorageError> {
+    let result = operation(pool);
     if let Err(e) = &result
         && !matches!(
             e.kind(),
@@ -245,6 +265,39 @@ fn with_pool<T>(
     }
     result.map_err(storage_io)
 }
+// Cursors share this transaction-local flag, not the manager's poison state.
+// A busy page pool aborts only its transaction; I/O failures also poison the pool.
+fn transaction_pool<T>(
+    pool: &SharedPool,
+    aborted: &AtomicBool,
+    operation: impl FnOnce(&mut BufferPool) -> io::Result<T>,
+) -> Result<T, StorageError> {
+    let mut pool = record_result(
+        aborted,
+        pool.lock()
+            .map_err(|_| StorageError::Unusable("page pool mutex poisoned".into())),
+    )?;
+    if aborted.load(Ordering::Acquire) {
+        return Err(StorageError::Unusable(
+            "Transaction aborted; rollback required".into(),
+        ));
+    }
+    // Observe and latch under the same mutex as publication: a failing cursor
+    // cannot unlock the pool and let commit overtake its abort notification.
+    record_result(aborted, pool_operation(&mut pool, operation))
+}
+
+fn record_result<T>(
+    aborted: &AtomicBool,
+    result: Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    result.inspect_err(|error| {
+        if error.aborts_transaction() {
+            aborted.store(true, Ordering::Release);
+        }
+    })
+}
+
 fn unsupported() -> StorageError {
     StorageError::UnsupportedOperation(
         "file backend does not support views, foreign keys or checks".into(),
@@ -259,8 +312,14 @@ fn next(id: u64) -> Result<u64, StorageError> {
 }
 
 impl FileTransaction {
+    fn with_pool<T>(
+        &self,
+        operation: impl FnOnce(&mut BufferPool) -> io::Result<T>,
+    ) -> Result<T, StorageError> {
+        transaction_pool(&self.pool, &self.aborted, operation)
+    }
     fn healthy(&self) -> Result<(), StorageError> {
-        with_pool(&self.pool, |pool| {
+        self.with_pool(|pool| {
             if pool.poisoned {
                 Err(io::Error::other("database is unusable; reopen it"))
             } else {
@@ -276,10 +335,10 @@ impl FileTransaction {
             .ok_or_else(|| StorageError::NotFound(format!("table {id}")))
     }
     fn read_row(&self, blob: buffer::Blob) -> Result<Vec<Value>, StorageError> {
-        with_pool(&self.pool, |pool| codec::decode_row(&pool.read(blob, ROW)?))
+        self.with_pool(|pool| codec::decode_row(&pool.read(blob, ROW)?))
     }
     fn install(&mut self, table: Table) -> Result<(), StorageError> {
-        validate_table(&table, |blob| self.read_row(blob).map_err(io::Error::other))?;
+        validate_table(&table, |blob| self.read_row(blob))?;
         let mut indexes = self.catalog.indexes.clone();
         for index in indexes
             .values_mut()
@@ -336,11 +395,11 @@ fn validate_row(table: &Table, row: &[Value]) -> Result<(), StorageError> {
 }
 fn validate_table(
     table: &Table,
-    mut read: impl FnMut(buffer::Blob) -> io::Result<Vec<Value>>,
+    mut read: impl FnMut(buffer::Blob) -> Result<Vec<Value>, StorageError>,
 ) -> Result<(), StorageError> {
     let mut keys: Vec<HashSet<Vec<u8>>> = table.keys.iter().map(|_| HashSet::new()).collect();
     for blob in table.rows.values() {
-        let row = read(*blob).map_err(storage_io)?;
+        let row = read(*blob)?;
         validate_row(table, &row)?;
         for (key, seen) in table.keys.iter().zip(&mut keys) {
             let mut values = Vec::new();

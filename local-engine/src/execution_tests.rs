@@ -322,3 +322,106 @@ fn test_cancelled_autocommit_completion_or_startup_poisons_session() {
         assert!(ready(handle.execute("SELECT 1", &[])).is_err());
     }
 }
+
+#[test]
+fn test_delivery_error_before_commit_observation_rolls_back_without_starting_commit() {
+    let gate = Arc::new(AtomicBool::new(false));
+    let engine = engine(MockStorage {
+        commit_ready: Some(gate),
+        ..Default::default()
+    });
+    let mut connection = ready(engine.connect()).unwrap();
+    let mut tx = ready(connection.begin_transaction()).unwrap();
+    crate::execution::corrupt_next_result();
+    let ResultSet::Rows(mut result) = ready(tx.execute("SELECT 1", &[])).unwrap() else {
+        panic!()
+    };
+    assert!(next_result(&mut result).unwrap().is_err());
+    assert!(matches!(
+        ready(tx.commit()),
+        Err(TransactionError::InvalidState(_))
+    ));
+    assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        engine
+            .storage_manager
+            .transactions_dropped
+            .load(Ordering::SeqCst),
+        1
+    );
+    // The unopened commit gate cannot block reuse after the aborted guard cleaned up.
+    let tx = ready(connection.begin_transaction()).unwrap();
+    ready(tx.rollback()).unwrap();
+}
+
+#[test]
+fn test_delivery_error_after_commit_transfer_cannot_veto_or_repeat_completion() {
+    for outcome in [Outcome::Success, Outcome::Error, Outcome::Pending] {
+        let gate = Arc::new(AtomicBool::new(false));
+        let engine = engine(MockStorage {
+            commit: outcome,
+            commit_ready: Some(gate.clone()),
+            ..Default::default()
+        });
+        let mut connection = ready(engine.connect()).unwrap();
+        let mut tx = ready(connection.begin_transaction()).unwrap();
+        crate::execution::corrupt_next_result();
+        let ResultSet::Rows(mut result) = ready(tx.execute("SELECT 1", &[])).unwrap() else {
+            panic!()
+        };
+        let mut completion = Box::pin(tx.commit());
+        assert!(
+            completion
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine
+                .storage_manager
+                .transactions_dropped
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert!(next_result(&mut result).unwrap().is_err());
+        assert!(next_result(&mut result).is_none());
+        match outcome {
+            Outcome::Pending => drop(completion), // Cancel the polled public guard's commit.
+            Outcome::Success | Outcome::Error => {
+                gate.store(true, Ordering::Release);
+                let answer = ready(completion);
+                if matches!(outcome, Outcome::Success) {
+                    answer.unwrap();
+                } else {
+                    assert_eq!(answer, Err(super::failure()));
+                }
+            }
+        }
+        assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            engine
+                .storage_manager
+                .transactions_dropped
+                .load(Ordering::SeqCst),
+            1
+        );
+        if matches!(outcome, Outcome::Success) {
+            let mut tx = ready(connection.begin_transaction()).unwrap();
+            assert!(ready(tx.execute("SELECT 2", &[])).is_ok());
+            ready(tx.rollback()).unwrap();
+        } else {
+            assert!(matches!(
+                ready(connection.execute("SELECT 2", &[])),
+                Err(ExecutionError::ConnectionLost(_))
+            ));
+        }
+        drop(connection);
+        assert_eq!(
+            engine.storage_manager.rollbacks.load(Ordering::SeqCst),
+            usize::from(matches!(outcome, Outcome::Success))
+        );
+    }
+}

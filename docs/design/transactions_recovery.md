@@ -12,7 +12,7 @@ publication. The [storage API](storage_api.md) defines provider capabilities;
 [file storage](file_storage.md) specifies page encoding and recovery details;
 [result delivery](result_delivery.md) specifies owned query snapshots. Remote
 sessions, MVCC, row locks, savepoints, background workers and WAL are deferred.
-No runtime or public method-signature change is proposed here.
+The baseline retains the existing public method signatures.
 
 ## Decisions and alternatives
 
@@ -92,10 +92,15 @@ Storage errors classify operation effects through `aborts_transaction()`:
 variants preserve the previous pending state. SQL applies the stricter whole-
 transaction abort policy above. The current serial providers do not detect
 logical write/write conflicts; a buffer-pool pin exhaustion can still report a
-physical busy `Conflict`. The direct-provider fatal-error rule is a contract:
-#31 must audit its enforcement, including pin-exhaustion `Conflict`, because
-`FileTransaction` currently has no separate per-transaction aborted flag. SQL
-already aborts on these errors. A returned SQL error alone is not a retry protocol.
+physical busy `Conflict`. File transactions now latch fatal errors in a shared
+transaction-local flag, including errors delivered through raw scan/index
+cursors. Subsequent operations reject work; consuming commit discards the aborted
+transaction and returns `InvalidState`, while rollback/drop release its resources.
+A busy-pool failure does not poison the manager: a fresh transaction can proceed
+after cleanup. I/O failures additionally poison the manager and require reopening.
+An old cursor's transaction flag cannot abort a later transaction; a physical I/O
+failure still poisons their shared pool. A returned SQL error alone is not a retry
+protocol.
 
 ## Session state, failures and cancellation
 
@@ -136,8 +141,10 @@ A future provider that suspends during commit must own enough state to either
 finish safely independently or drop/discard unpublished work and release its
 resources. After publication might have started, it must preserve a recoverable
 committed state and treat confirmation as uncertain. Making the session unusable
-alone is insufficient if the provider leaks database exclusion. #31 must verify
-these obligations with both real providers and injected pending/error providers.
+alone is insufficient if the provider leaks database exclusion. The lifecycle
+suites now exercise acquisition/statement cancellation with both real providers
+and pending/error commit ownership with injected providers. Bundled commits have
+no pending phase inside a poll.
 
 A public row set has no transaction lock. Cancelling one pending row poll retains
 its source; closing/dropping it releases the source. A delivery error flags its
@@ -147,8 +154,9 @@ flag observation in `commit_transaction`, before it transfers provider ownership
 is the cutoff: an observed failure aborts and rolls back; a signal arriving after
 that observation cannot veto the started commit, even if confirmation is pending.
 This resolves concurrent result-poll/commit ordering without a background owner
-or live result borrow. #31 must test both sides of this cutoff. An error after
-commit cannot retroactively roll back that commit.
+or live result borrow. Local execution tests cover both sides of the cutoff,
+including successful, failed and cancelled pending commit confirmation. An error
+after commit cannot retroactively roll back that commit.
 
 ## Isolation, lock order and progress
 
@@ -282,20 +290,21 @@ or that process-exit tests establish all power-loss behavior.
 
 | Area | Existing evidence | Remaining verification |
 | --- | --- | --- |
-| Session state/guard ownership | `engine/tests/api.rs`; `local-engine/src/tests.rs` exercise consumed guards, unpolled/pending commit, failures and duplicate cleanup. | #31: run equivalent lifecycle/resource-release cases on both real providers, including a cancelled waiting begin. |
-| Statement errors/cancellation | `local-engine/src/execution_tests.rs` injects pending scans/startup/commit, spool failures and rollback failures; memory SQL tests exercise transaction aborts. | #31: real-provider cancellation releases exclusion and private resources; test the chosen delivery-error observation cutoff around commit and enforce fatal provider errors. |
+| Session state/guard ownership | `engine/tests/api.rs` and `local-engine/src/tests.rs` cover consumed guards, unpolled/pending commit and failures. `file-storage/tests/transaction_lifecycle.rs` runs real-provider guard/drop, unpolled completion and cancelled begin contracts, checks waiter wake/progress and verifies the file lock is released. | Future providers that suspend during commit need equivalent cleanup tests; current local commits finish synchronously once polled. |
+| Statement errors/cancellation | `local-engine/src/execution_tests.rs` covers both delivery-error/commit orderings and counts provider destruction to detect duplicate cleanup. `transaction_lifecycle.rs` cancels real scans/sorts in autocommit and explicit transactions. File unit tests cover fatal write/scan/index/validation errors, old cursor flags, manager poisoning and public failed-commit cleanup/reopen. | Full disk-exhaustion and device-failure coverage remain separate reliability work; tests inject representative errors rather than simulate every filesystem. |
 | Recovery | `file-storage/src/tests.rs` exits a child during private writes and before/during/after root publication, reopens and commits again; file contracts check corrupt/unsupported files and cross-process locking. | #30: review every publication fault boundary and legacy-format policy against this design; retain explicit limits on physical failure coverage. |
 | Indexes | `file-storage/tests/contracts.rs` shares key/index, scalar, bound and snapshot tests across providers, tests reopen and compares indexed reads with a scan. | #33: crash-recover a transaction that changes rows, index definitions and keys together; verify recovered lookup/scan equivalence and uniqueness. |
-| Isolation | Both providers hold one database mutex for the transaction; file tests reject competing opens. | #32: deterministic multi-session anomaly, DDL/index visibility, blocked-reader/writer and waiter-cancellation schedules on both providers. |
+| Isolation | Both providers hold one database mutex for the transaction; file tests reject competing opens. Lifecycle tests verify waiter cancellation, owner cleanup and pending schema/row rollback across sessions. | #32: complete deterministic anomaly schedules for repeated/predicate reads, read/write and write/write ordering, and schema/index visibility on both providers. |
 
-[#31](https://github.com/adityarao2005/database/issues/31) keeps the awaited commit
-and synchronous backend rollback signatures. Audit cancellation before acquisition,
-during statement production, after the guard transfers commit ownership and on
-provider failure. Add provider-side fatal-error state enforcement where required,
-including the file pin-exhaustion case, and test both sides of the chosen delivery-
-error/commit cutoff. Record session reusability separately from manager health and
-commit outcome. Any future detached-worker implementation needs a separate design
-for operation ownership, shutdown and completion ordering.
+[#31](https://github.com/adityarao2005/database/issues/31) retains awaited commit
+and synchronous backend rollback. Its implementation now enforces file-provider
+fatal-error state and tests cancelled acquisition/production, consumed and dropped
+guards, unpolled completion, failed commit, both delivery-error/commit orderings,
+and resource release. Shared lifecycle tests use explicit polls and wake counters
+rather than timing sleeps and run on both real providers. Failure tests distinguish
+session usability, transaction abort and manager poisoning; reopened file contents
+also demonstrate that lost confirmation does not imply rollback. Future detached
+workers still need a separate ownership/shutdown/ordering design.
 
 [#32](https://github.com/adityarao2005/database/issues/32) verifies the chosen serial
 model rather than implementing MVCC. Use explicit polls, barriers and event logs;

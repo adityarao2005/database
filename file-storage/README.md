@@ -39,6 +39,11 @@ all managers, transactions and storage scan cursors have dropped. Public SQL
 results are independently spooled by the local engine and do not hold this lock.
 Dropping an unfinished transaction discards its unpublished catalog and rows.
 
+Fatal operation or raw-cursor errors abort the originating storage transaction;
+further work is rejected and commit discards pending changes. Rollback/drop still
+release its resources. A busy cache aborts only that transaction; an I/O error
+also poisons the manager and requires reopening.
+
 Successful commits flush page data and sync before publishing/syncing the new
 catalog root. An I/O failure makes the manager unusable. Drop all handles and
 reopen; an uncertain commit may have published. Opening recovers a valid commit root after an interrupted or torn publication,
@@ -66,4 +71,6 @@ See the [format, cache and durability design](../docs/design/file_storage.md).
 Run `cargo test -p file-storage`; tests cover a shared memory/file SQL contract,
 one/two-frame caches, multi-page values, process locking/reopen, corruption
 rejection, constraint/index atomicity, index access page reads, commit fault
-injection and subprocess interruption/recovery.
+injection and subprocess interruption/recovery. The shared
+[transaction lifecycle suite](tests/transaction_lifecycle.rs) verifies cancellation,
+guard cleanup, waiter progress and file-lock release with both real providers.

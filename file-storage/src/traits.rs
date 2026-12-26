@@ -372,13 +372,16 @@ impl RowRead<FileStorageManager> for FileTransaction {
             table.columns.iter().map(column).collect::<Vec<_>>().into();
         let mut rows = table.rows.clone().into_iter();
         let pool = self.pool.clone();
+        let aborted = self.aborted.clone();
         let mut finished = false;
         Ok(Box::pin(stream::iter(std::iter::from_fn(move || {
             if finished {
                 return None;
             }
             let (row_id, blob) = rows.next()?;
-            let result = with_pool(&pool, |pool| codec::decode_row(&pool.read(blob, ROW)?));
+            let result = transaction_pool(&pool, &aborted, |pool| {
+                codec::decode_row(&pool.read(blob, ROW)?)
+            });
             if result.is_err() {
                 finished = true;
             }
@@ -403,26 +406,31 @@ impl RowRead<FileStorageManager> for FileTransaction {
         let ids = index.lookup(search)?;
         let table = self.table(index.table_id)?;
         let columns = definition(table, &self.catalog).columns;
-        let mut rows = ids
-            .into_iter()
-            .map(|id| {
-                table
-                    .rows
-                    .get(&id)
-                    .copied()
-                    .map(|blob| (id, blob))
-                    .ok_or_else(|| StorageError::Unusable("index refers to missing row".into()))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter();
+        let mut rows = record_result(
+            &self.aborted,
+            ids.into_iter()
+                .map(|id| {
+                    table
+                        .rows
+                        .get(&id)
+                        .copied()
+                        .map(|blob| (id, blob))
+                        .ok_or_else(|| StorageError::Unusable("index refers to missing row".into()))
+                })
+                .collect::<Result<Vec<_>, _>>(),
+        )?
+        .into_iter();
         let pool = self.pool.clone();
+        let aborted = self.aborted.clone();
         let mut finished = false;
         Ok(Box::pin(stream::iter(std::iter::from_fn(move || {
             if finished {
                 return None;
             }
             let (row_id, blob) = rows.next()?;
-            let result = with_pool(&pool, |pool| codec::decode_row(&pool.read(blob, ROW)?));
+            let result = transaction_pool(&pool, &aborted, |pool| {
+                codec::decode_row(&pool.read(blob, ROW)?)
+            });
             if result.is_err() {
                 finished = true;
             }
@@ -453,7 +461,7 @@ impl RowWrite<FileStorageManager> for FileTransaction {
         let mut ids = Vec::with_capacity(rows.len());
         for bytes in encoded {
             let row_id = next(table.last_row)?;
-            let blob = with_pool(&self.pool, |pool| pool.append(&bytes, ROW))?;
+            let blob = self.with_pool(|pool| pool.append(&bytes, ROW))?;
             table.rows.insert(row_id, blob);
             table.last_row = row_id;
             ids.push(row_id);
@@ -479,10 +487,9 @@ impl RowWrite<FileStorageManager> for FileTransaction {
             encoded.push((*row_id, codec::encode_row(row).map_err(storage_io)?));
         }
         for (row_id, bytes) in encoded {
-            table.rows.insert(
-                row_id,
-                with_pool(&self.pool, |pool| pool.append(&bytes, ROW))?,
-            );
+            table
+                .rows
+                .insert(row_id, self.with_pool(|pool| pool.append(&bytes, ROW))?);
         }
         self.install(table)
     }

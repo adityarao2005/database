@@ -52,8 +52,11 @@ the resulting table, including duplicates within a batch.
 Commit appends a new catalog chain, flushes dirty pages, calls sync_all, writes
 the alternate root with an incremented generation, then sync_all again. Only
 then does it replace the manager's committed catalog. Read-only commits do not
-publish a new root. Disk errors poison the manager; callers must drop/reopen it
-rather than continue from an uncertain state. The commit body uses synchronous
+publish a new root. A transaction-local flag latches fatal operation/cursor errors.
+After a busy-pool `Conflict`, reads/writes reject further work and commit discards
+the transaction with `InvalidState`; rollback/drop remain available. This does
+not poison the manager. Disk errors additionally poison the manager; callers
+must drop/reopen it rather than continue from an uncertain state. The commit body uses synchronous
 I/O and has no cancellation point after publication starts.
 
 Rollback/drop discards the private catalog without publishing. Orphan private
@@ -111,6 +114,14 @@ undo before eviction. Append-only copy-on-write pages give this MVP safe logical
 rollback and a real bounded cache with recovery confined to the stated crash model.
 
 ## Validation and release
+
+The #31 lifecycle suite in `file-storage/tests/transaction_lifecycle.rs` runs on
+both providers and checks guard cleanup, cancelled queued acquisition, unpolled
+completion and cancelled scan/sort production. It verifies blocked waiters wake
+and can proceed and that file handles release their lock after cleanup. File
+unit tests additionally cover fatal busy operations and raw cursors, preservation
+of the `Conflict` category through validation, generation-specific abort flags,
+I/O poisoning and public commit failure with safe reopen.
 
 Test cache bounds, LRU hits/eviction, pinned exhaustion, dirty writeback and
 multi-page records. Exercise SQL through Client/LocalEngine on memory and file

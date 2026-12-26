@@ -1,0 +1,20 @@
+[package]
+name = "database-grpc"
+version = "0.1.0"
+edition = "2024"
+description = "Tonic bindings for database.v1"
+license = "MIT"
+repository = "https://github.com/adityarao2005/database"
+
+[dependencies]
+bytes = "1"
+database-protocol = { path = "../protocol" }
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+
+[build-dependencies]
+database-protocol = { path = "../protocol" }
+prost = "0.14"
+tonic-prost-build = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

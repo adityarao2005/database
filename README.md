@@ -13,6 +13,10 @@ interrupted commits through copy-on-write pages and alternating commit roots.
 See the [SQL subset](./docs/design/sql_preparation.md) and
 [storage limits](./docs/design/file_storage.md).
 
+The [v1 protocol library](./protocol/README.md) and [gRPC bindings](./grpc/README.md)
+support message validation and in-process RPC tests. Remote SQL execution and
+the standalone server are still planned.
+
 ## Design Docs
 
 You may find design docs in [here](./docs/design/README.md)

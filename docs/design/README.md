@@ -11,10 +11,10 @@ provides paged persistence with a bounded buffer pool. See the
 limits. Interrupted commits recover through alternating commit roots; remote execution remains deferred. The diagrams below describe the intended
 architecture; backend-specific classes may still be design targets.
 
-The [#35 remote design](./remote_sql_db.md) proposes a gRPC/Protobuf exporter around
-the embedded engine and a generic `RemoteEngine<Connector>`, with a
-[candidate schema](./proto/database_v1.proto). It remains a design draft; the
-codec, connector, exporter and server are the next implementation tasks.
+The [#35 remote design](./remote_sql_db.md) proposes a gRPC exporter around
+the embedded engine and a generic `RemoteEngine<Connector>`. The
+[v1 codec](../../protocol/README.md) and [gRPC bindings](../../grpc/README.md)
+are implemented. The connector, exporter and standalone server are planned.
 
 Current execution returns `ResultSet` values with owned row cursors and column
 metadata. Local results use bounded temporary-file spooling. Operation-specific

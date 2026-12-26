@@ -1,15 +1,16 @@
 # gRPC exporter, standalone server and remote engine
 
-Review draft for [#35](https://github.com/adityarao2005/database/issues/35), under
+Design for [#35](https://github.com/adityarao2005/database/issues/35), under
 [#34](https://github.com/adityarao2005/database/issues/34). The chosen first
 transport is actual gRPC with Protobuf messages over HTTP/2. The standalone
 application configures the embedded `LocalEngine` and attaches a server exporter;
 the client uses `Client<RemoteEngine<C>>`, with a replaceable connector `C`.
 SQL preparation/execution/storage remain in the embedded implementation.
 
-This is a design and [candidate schema](proto/database_v1.proto), not implemented
-remote support. `remote-engine` is still a scaffold; there is no server binary.
-Review the wire contract and proposed rollback amendment before implementation.
+The [v1 schema](../../protocol/proto/database_v1.proto),
+[Prost codec](../../protocol/README.md) and [generated gRPC bindings](../../grpc/README.md)
+are implemented under #36. In-process tests run RPCs against a test service.
+`remote-engine` is still a scaffold. The exporter and server binary are planned.
 The [local transaction](transactions_recovery.md) and
 [result delivery](result_delivery.md) contracts remain the behavior to preserve.
 
@@ -43,8 +44,8 @@ Database paths are server configuration, never client-supplied filesystem paths.
 | `engine` | Existing application-facing traits, values, results and guards; no gRPC dependency. |
 | `local-engine` and providers | Existing embedded behavior and serial isolation. Server execution budgets are explicit local options, not protocol parsing in storage. |
 | `remote-engine` | Generic `RemoteEngine<C>`, connection wrapper and connector/session traits using engine-owned types. No Tonic, Protobuf or SQL AST dependency. |
-| New `protocol` / `database-protocol` | Versioned schema, generated message types, validation and golden codecs using Prost. Runtime/transport/engine independent. |
-| New `grpc` / `database-grpc` | Generated Tonic RPC stubs, wire/value adapters, `GrpcConnector` and reusable `GrpcExporter<E>` modules. Depends on the generic remote traits and protocol library. |
+| `protocol` / `database-protocol` | Versioned schema, generated message types, validation and golden tests using Prost. Independent of the runtime, transport and engine. |
+| `grpc` / `database-grpc` | Generated Tonic RPC stubs with a validated codec. Wire/value adapters, `GrpcConnector` and reusable `GrpcExporter<E>` modules are planned. |
 | New `server` / `database-server` | Binary: configure one LocalEngine with memory/file storage, runtime, exporter, listen address, credentials and shutdown. |
 
 The crate split lets another connector implement another protocol without importing
@@ -54,7 +55,8 @@ endpoint. SQL and separately typed parameters cross the network; parser ASTs,
 Rust enum layouts, storage IDs and physical plans do not.
 
 Use Tokio for the gRPC client/server runtime, Tonic for HTTP/2 RPC service/client
-integration, and Prost for messages. Pin mutually compatible versions during #36.
+integration, and Prost for messages. The lockfile records the compatible versions
+used to build and test the bindings.
 Tonic documents its Tokio-based transport and separately configurable message
 limits; configure both send and receive limits explicitly rather than relying
 on defaults. See [Tonic](https://docs.rs/tonic/latest/tonic/).
@@ -276,22 +278,24 @@ an unknown outcome under the documented file recovery model.
 
 ## Values, compatibility and diagnostics
 
-Use the [schema](proto/database_v1.proto) as the candidate field/tag contract.
+Use the [schema](../../protocol/proto/database_v1.proto) as the v1 field/tag contract.
 All request/reply oneofs must be set. Explicit SQL NULL differs from missing
 value; absent affected-row count differs from zero. Preserve signed 64-bit ints,
 finite doubles including signed zero, UTF-8 strings and Boolean values. Columns
 are ordered and may have duplicate names; every row's width must match metadata.
-CHAR/VARCHAR lengths are positive character counts, never narrowed/wrapped to a
-platform `usize` when out of range. Other type lengths must be zero.
+CHAR and VARCHAR lengths count characters and must fit the platform `usize`.
+Table declarations require positive lengths. Output metadata can include
+`VARCHAR(0)` because the embedded engine infers that type for an empty string
+expression. All other kinds have length zero.
 
 DATE is proleptic Gregorian with year -262143..262142 and valid month/day,
 including year zero. TIME carries raw seconds from midnight (0..86399) and
 nanoseconds (0..1999999999), with the upper half representing a leap second.
 Do not convert through a timestamp, timezone or a lossy formatted string. The
 adapter must preserve Chrono's raw time representation, including unusual leap
-positions, and reject invalid components. #36/#40 must cover codec and full local/
-remote round trips; any embedded spool limitation discovered by these edge tests
-must be resolved before claiming parity. See
+positions, and reject invalid components. The codec tests cover component
+conversion and wire round trips. #40 must verify the full execution path,
+including temporary spools and file storage, before claiming parity. See
 [Chrono date](https://docs.rs/chrono/latest/chrono/struct.NaiveDate.html) and
 [time representation](https://docs.rs/chrono/latest/chrono/struct.NaiveTime.html).
 
@@ -318,16 +322,17 @@ values, tokens and paths from routine logs; correlate using safe request metadat
 
 ## Initial limits and deployment profile
 
-These are selected implementation defaults for review, advertised where relevant
-by `OpenSession`. A client can accept stricter server limits, never relax them.
+The codec implements the v1 payload limits. Worker counts, execution budgets
+and lease enforcement are server tasks. `OpenSession` advertises the applicable
+limits. A client can accept stricter server limits, never relax them.
 Measure complete encoded envelope sizes, including row/page overhead.
 
 | Limit | Initial default |
 | --- | --- |
 | gRPC encoded/decoded message; compression | 8 MiB in both directions; compression disabled in v1 |
 | Encoded request; SQL UTF-8; parameter count | 4 MiB; 1 MiB; 1024 |
-| Text value; columns; encoded row | 1 MiB text; 4096 columns; 3 MiB row |
-| Result metadata; encoded page; diagnostic | 3 MiB; 4 MiB; 16 KiB |
+| Text value or column name, columns, encoded row | 1 MiB text, 4096 columns, 3 MiB row |
+| Session reply including metadata, fetch reply including page, diagnostic | 3 MiB, 4 MiB, 16 KiB |
 | Page target | Up to 256 rows / 256 KiB; one larger row may exceed target, within hard caps |
 | Sessions; command queue; active ordinary RPC handlers | 32; one ordinary request per session plus reserved cleanup signal; 64 handlers |
 | Result handles | 8 per origin session, 32 per principal, 128 globally, including results whose origin session closed |
@@ -418,20 +423,16 @@ regressions, not evidence that the unimplemented network path already works.
 
 | Issue | Concrete delivery under this design |
 | --- | --- |
-| #36 | Finalize/package the schema, runtime-free Prost codec and validation; generate message types reproducibly; add roundtrip, golden, malformed/limit, optional-count, date/time and compatibility tests. The custom database contract uses gRPC framing rather than inventing another TCP protocol. |
+| #36 | Implemented the schema, runtime-independent Prost codec, validation and generated Tonic stubs. Tests cover compatibility, malformed inputs, limits, scalar round trips, session checks and in-process RPC framing. |
 | #37 | Replace the remote scaffold with generic connector/session adapters. Implement the async-confirmed rollback/drop-request amendment across engine/local/mock implementations and preserve lifecycle tests. Prove replacement with a different-encoding test connector. |
 | #38 | Build reusable exporter/session/result workers and the standalone Tokio binary. Add execution budgets, control cancellation, leases, authentication/TLS, configuration and graceful shutdown; prove owner progress under queued begins and slow result consumers. |
 | #39 | Implement the gRPC connector and paged row source, actor ordering, phase/generation checks and drop cleanup; no command replay after uncertainty. |
 | #40 | Ship embedded-exporter/server/client examples and run the shared SQL suite remotely over both providers, plus malformed/oversized frames, cancellation, retry suppression, paging replay, lease expiry, TLS/auth and shutdown tests. |
 
-Review and commit the design before implementing these tasks. Task scope is
-recorded locally here; no issue-state or external publication change is implied.
-Syntax-check the proposed schema from the repository root:
+Run the wire contract tests from the repository root. The protocol build script
+uses a bundled compiler. The transport build script reads the resulting descriptor
+and imports the protocol crate's message types directly.
 
 ```sh
-protoc --proto_path=docs/design/proto \
-  --descriptor_set_out=/tmp/database-v1-design.pb \
-  docs/design/proto/database_v1.proto
+cargo test --locked -p database-protocol -p database-grpc
 ```
-
-Semantic codec behavior is a #36 deliverable, not established by that syntax check.

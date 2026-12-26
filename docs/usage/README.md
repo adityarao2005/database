@@ -90,13 +90,15 @@ limits. The example leaves the database file at the supplied path.
 
 ## Standalone and remote execution
 
-There is no standalone server binary or network protocol implementation yet.
-`remote-engine` remains a scaffold. The [#35 design](../design/remote_sql_db.md)
-proposes a reusable gRPC exporter around the embedded engine, a standalone server
-and `RemoteEngine<Connector>` using the same public client/transaction/result API.
-The [candidate Protobuf schema](../design/proto/database_v1.proto) defines session
-commands and owned paged results; these remote constructors and RPCs are not yet
-available as application APIs.
+Use the [protocol library](../../protocol/README.md) to encode, decode and
+validate [v1 Protobuf messages](../../protocol/proto/database_v1.proto).
+The [gRPC bindings](../../grpc/README.md) generate a client and server interface
+from the same schema. Cargo builds both with a bundled Protobuf compiler.
+
+Run the codec tests and in-process RPC examples with
+`cargo test -p database-protocol -p database-grpc`. The RPC tests use a test
+service. The [remote design](../design/remote_sql_db.md) describes the planned
+embedded engine exporter, standalone server and `RemoteEngine<Connector>`.
 
 ## Implementing a storage provider
 

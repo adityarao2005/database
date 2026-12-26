@@ -1,0 +1,15 @@
+[package]
+name = "database-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Protobuf wire messages and validation for database.v1"
+license = "MIT"
+repository = "https://github.com/adityarao2005/database"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false }
+prost = "0.14"
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"

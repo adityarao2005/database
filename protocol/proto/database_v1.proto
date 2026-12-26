@@ -1,5 +1,4 @@
-// #35 review draft. This is a candidate contract, not a deployed wire API.
-// Semantics, validation and limits are specified in ../remote_sql_db.md.
+// Wire contract for database.v1. See ../README.md for validation and compatibility.
 syntax = "proto3";
 package database.v1;
 
@@ -123,7 +122,9 @@ enum SqlTypeKind {
 }
 message SqlType {
   SqlTypeKind kind = 1;
-  uint64 length = 2; // Positive for CHAR/VARCHAR; zero for every other kind.
+  // Output metadata only. CHAR is positive. VARCHAR may be zero for an
+  // inferred empty string. Every other kind has length zero.
+  uint64 length = 2;
 }
 message Value {
   oneof kind {

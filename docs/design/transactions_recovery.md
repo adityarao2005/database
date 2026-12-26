@@ -10,8 +10,9 @@ not constitute approval of the design gate. Review this document before closing
 This document governs local transaction ownership, isolation, cancellation and
 publication. The [storage API](storage_api.md) defines provider capabilities;
 [file storage](file_storage.md) specifies page encoding and recovery details;
-[result delivery](result_delivery.md) specifies owned query snapshots. Remote
-sessions, MVCC, row locks, savepoints, background workers and WAL are deferred.
+[result delivery](result_delivery.md) specifies owned query snapshots. The
+[remote design](remote_sql_db.md) covers gRPC sessions and their workers.
+MVCC, row locks, savepoints and WAL remain deferred.
 The baseline retains the existing public method signatures.
 
 ## Decisions and alternatives
@@ -20,7 +21,7 @@ The baseline retains the existing public method signatures.
 | --- | --- | --- |
 | Isolation | One exclusive database mutex per storage manager, held for the entire transaction, including reads and preparation. | Reader/writer locks or MVCC permit overlap but need snapshot, conflict and catalog-dependency rules. Serial execution keeps those rules small at the cost of throughput and long waits. |
 | File recovery | Append immutable copy-on-write pages, sync them, then publish and sync an alternate commit root. | In-place updates require WAL/undo before dirty eviction. Atomic file replacement rewrites all rows. Shadow paging fits the existing buffer pool; orphan-page reclamation is deferred. |
-| Completion | Await provider commit; rollback is synchronous at the backend boundary. | Detached work plus completion observers requires a scheduler and persistent operation ownership. The current API has neither requirement. |
+| Completion | The connection awaits commit and rollback. Local storage rollback is synchronous. | Remote sessions can transfer cleanup to a worker while local sessions can complete rollback in one poll. |
 | SQL statement failure | Roll back autocommit; abort an explicit transaction until rollback. | Savepoints could undo only the failed statement but require another storage boundary. Earlier successful explicit statements are discarded on rollback. |
 | Indexes | Persist definitions; derive ordered in-memory entries and publish them with rows. | Persisted B-tree pages and incremental updates reduce rebuild costs but expand recovery and page-lifetime work. |
 | Results | Owned statement snapshots, spooled before autocommit completes. | Live borrowed streams hold transactions open and change API lifetimes; background producers require cancellation and scheduling machinery. |
@@ -46,8 +47,13 @@ that protection.
 | `Transaction::rollback(self)` in storage | Synchronous, consumes private state without publication. |
 | `ConnectionHandle::begin_transaction(&mut self)` | Async, installs the provider transaction or reports startup failure. |
 | `ConnectionHandle::commit_transaction(&mut self)` | Async, moves the provider transaction out before awaiting commit. |
-| `ConnectionHandle::rollback_transaction(&mut self)` | Synchronous, removes the active/aborted transaction and rolls it back. |
-| Public `Transaction::commit(self)` / `rollback(self)` | Both async, consume the guard; backend rollback has no suspension point. |
+| `ConnectionHandle::rollback_transaction(&mut self)` | Async, awaits confirmation. Local rollback completes in one poll. |
+| `ConnectionHandle::request_rollback(&mut self)` | Synchronous hook for guard drop. Takes responsibility for cleanup without waiting for a network response. |
+| Public `Transaction::commit(self)` / `rollback(self)` | Both async, consume the guard and transfer cleanup to the backend on first poll. |
+
+The [#37 connector](remote_sql_db.md#connector-and-confirmed-rollback) uses
+these separate rollback paths to wait for an explicit remote acknowledgement
+and keep guard drop nonblocking.
 
 The older design's separate `Completion` return type is absent from the current
 API. A backend may use a completion channel internally, as the API mock does.
@@ -56,8 +62,8 @@ leaves independently executing work. `TransactionError::CompletionLost`, where a
 backend uses it, means lost confirmation rather than a known rollback.
 
 The public guard borrows its connection exclusively. A connection borrows its
-creating engine. Dropping an unfinished guard invokes synchronous backend
-rollback; dropping a handle drops any provider transaction still owned by it.
+creating engine. Dropping an unfinished guard invokes `request_rollback`.
+Dropping a handle drops any provider transaction still owned by it.
 A provider must discard unpublished changes and release transaction exclusion
 on drop. An independently owned storage cursor may retain immutable snapshot
 resources after the transaction ends. There is no fallible connection-close API.
@@ -336,7 +342,7 @@ or that process-exit tests establish all power-loss behavior.
 | Isolation | `file-storage/tests/isolation.rs` verifies dirty reads/writes, repeated/predicate reads, write skew, absent-key uniqueness, atomic catalog/index visibility, stable cursors, multiple waiters, separate databases, cloned managers and cross-thread ordering on real providers. | New providers or concurrency models must supply equivalent evidence; these schedules are not a formal proof or a fairness/latency guarantee. |
 
 [#31](https://github.com/adityarao2005/database/issues/31) retains awaited commit
-and synchronous backend rollback. Its implementation now enforces file-provider
+and synchronous storage rollback. Its implementation now enforces file-provider
 fatal-error state and tests cancelled acquisition/production, consumed and dropped
 guards, unpolled completion, failed commit, both delivery-error/commit orderings,
 and resource release. Shared lifecycle tests use explicit polls and wake counters

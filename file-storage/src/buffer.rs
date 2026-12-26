@@ -60,6 +60,16 @@ pub(crate) struct BufferPool {
     pub fault: u8,
 }
 
+#[cfg(unix)]
+impl Drop for BufferPool {
+    fn drop(&mut self) {
+        // A concurrently spawned child can share this open file description
+        // until exec. Closing just our descriptor would leave the lock held
+        // during that window, even after the last transaction/cursor exited.
+        let _ = self.file.unlock();
+    }
+}
+
 pub(crate) fn corrupt(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }

@@ -19,6 +19,7 @@ classDiagram
         async begin_transaction()
         async commit_transaction()
         async rollback_transaction()
+        request_rollback()
         async execute_query(string, values)
     }
 
@@ -87,7 +88,7 @@ classDiagram
         async delete(TableId, RowId) Result
         async update(TableId, RowId, Tuple) Result
         async commit()
-        async rollback()
+        rollback()
     }
 
     QueryManager <--* LocalEngine
@@ -104,8 +105,9 @@ The local connection handle owns at most one storage transaction. The public
 `Transaction<'conn, H>` guard holds an exclusive mutable borrow of its connection
 handle, so callers cannot execute through the connection, begin another
 transaction, or drop the connection while the guard is alive. Dropping an
-unfinished public guard calls the handle's synchronous rollback operation before
-the connection can be used or dropped again.
+unfinished public guard calls the handle's synchronous `request_rollback` hook.
+The local handle uses the same synchronous storage rollback for this hook and
+for the first poll of explicit `rollback_transaction`.
 
 The following state machine shows the lifecycle boundary for a general local
 connection handle. It includes provider responsibilities when the handle or its

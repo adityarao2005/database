@@ -51,10 +51,16 @@ fn test_limit_stops_scan_and_preserves_metadata_without_rows() {
 fn test_cancelled_spool_production_releases_scan_files_and_transaction() {
     for (explicit, ordered) in [(false, false), (true, false), (false, true), (true, true)] {
         crate::execution::created_paths();
-        let engine = engine(MockStorage {
-            scan_rows: 10000,
-            ..Default::default()
-        });
+        let engine = LocalEngine::with_limits(
+            MockStorage {
+                scan_rows: 10000,
+                ..Default::default()
+            },
+            ExecutionLimits {
+                max_total_bytes: 4096,
+                ..Default::default()
+            },
+        );
         let mut handle = LocalConnectionHandle::new(&engine);
         if explicit {
             ready(handle.begin_transaction()).unwrap();
@@ -94,11 +100,141 @@ fn test_cancelled_spool_production_releases_scan_files_and_transaction() {
                 handle.current_transaction,
                 TransactionState::Aborted(_)
             ));
-            handle.rollback_transaction().unwrap();
+            ready(handle.rollback_transaction()).unwrap();
         } else {
             assert!(matches!(handle.current_transaction, TransactionState::Idle));
         }
         assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+        // The cancelled output or sort run must have returned every byte.
+        let text = Value::String("x".repeat(4096 - 9));
+        ready(handle.execute("SELECT ?", &[text])).unwrap();
+    }
+}
+
+#[test]
+fn output_budget_fails_before_commit_and_returns_partial_write_capacity() {
+    for explicit in [false, true] {
+        let engine = LocalEngine::with_limits(
+            MockStorage::default(),
+            ExecutionLimits {
+                max_output_bytes: 10,
+                max_total_bytes: 11,
+                ..Default::default()
+            },
+        );
+        let mut handle = LocalConnectionHandle::new(&engine);
+        if explicit {
+            ready(handle.begin_transaction()).unwrap();
+        }
+        // A tag, an eight-byte length and two UTF-8 bytes are one byte too many.
+        let query = "SELECT ?";
+        assert!(matches!(
+            ready(handle.execute(query, &[Value::String("λ".into())])),
+            Err(ExecutionError::ResourceExhausted(_))
+        ));
+        if explicit {
+            assert!(matches!(
+                handle.current_transaction,
+                TransactionState::Aborted(_)
+            ));
+            assert!(matches!(
+                ready(handle.commit_transaction()),
+                Err(TransactionError::InvalidState(_))
+            ));
+        }
+        assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+        ready(handle.execute(query, &[Value::String("x".into())])).unwrap();
+    }
+}
+
+#[test]
+fn retained_results_share_engine_budget_until_release() {
+    let engine = LocalEngine::with_limits(
+        MockStorage::default(),
+        ExecutionLimits {
+            max_total_bytes: 9,
+            ..Default::default()
+        },
+    );
+    let mut second = ready(engine.connect()).unwrap();
+    for release in ["close", "drop", "eof", "error"] {
+        let mut first = ready(engine.connect()).unwrap();
+        if release == "error" {
+            crate::execution::corrupt_next_result();
+        }
+        let ResultSet::Rows(mut rows) = ready(first.execute("SELECT 1", &[])).unwrap() else {
+            panic!("expected result")
+        };
+        drop(first);
+        assert!(matches!(
+            ready(second.execute("SELECT 2", &[])),
+            Err(ExecutionError::ResourceExhausted(_))
+        ));
+        match release {
+            "close" => rows.close(),
+            "drop" => drop(rows),
+            "eof" => {
+                assert_eq!(next_result(&mut rows).unwrap().unwrap(), [Value::Int(1)]);
+                assert!(next_result(&mut rows).is_none());
+            }
+            "error" => assert!(next_result(&mut rows).unwrap().is_err()),
+            _ => unreachable!(),
+        }
+        ready(second.execute("SELECT 2", &[])).unwrap();
+    }
+}
+
+#[test]
+fn statement_budget_counts_sort_inputs_and_output_simultaneously() {
+    // A sorted record holds a key and value (18 bytes), the projection only
+    // the value (9 bytes). 129 records force a merge of two live runs.
+    for (rows, peak) in [(1, 18 + 9), (129, 2 * 129 * 18)] {
+        for fits in [false, true] {
+            crate::execution::created_paths();
+            let engine = LocalEngine::with_limits(
+                MockStorage {
+                    scan_rows: rows,
+                    ..Default::default()
+                },
+                ExecutionLimits {
+                    max_output_bytes: 9,
+                    max_statement_bytes: peak - u64::from(!fits),
+                    max_total_bytes: peak,
+                },
+            );
+            let mut handle = LocalConnectionHandle::new(&engine);
+            let mut query = Box::pin(handle.execute("SELECT id FROM t ORDER BY id LIMIT 1", &[]));
+            if rows > 128 {
+                assert!(
+                    query
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            match ready(query) {
+                Ok(ResultSet::Rows(mut result)) if fits => {
+                    assert_eq!(next_result(&mut result).unwrap().unwrap(), [Value::Int(1)]);
+                }
+                Err(ExecutionError::ResourceExhausted(_)) if !fits => {}
+                _ => panic!("unexpected result for {rows} rows, fits={fits}"),
+            }
+            assert_eq!(
+                engine.storage_manager.commits.load(Ordering::SeqCst),
+                usize::from(fits)
+            );
+            assert_eq!(
+                engine.storage_manager.rollbacks.load(Ordering::SeqCst),
+                usize::from(!fits)
+            );
+            assert!(
+                crate::execution::created_paths()
+                    .iter()
+                    .all(|p| !p.exists())
+            );
+            ready(handle.execute("SELECT 2", &[])).unwrap();
+        }
     }
 }
 
@@ -160,7 +296,7 @@ fn test_delivery_error_aborts_originating_transaction_and_is_terminal() {
                 handle.current_transaction,
                 TransactionState::Aborted(_)
             ));
-            handle.rollback_transaction().unwrap();
+            ready(handle.rollback_transaction()).unwrap();
         }
     }
 }
@@ -228,7 +364,7 @@ fn test_cancelled_scan_rolls_back_autocommit_and_aborts_explicit_transaction() {
                 TransactionState::Aborted(_)
             ));
             assert!(ready(handle.execute("SELECT 1", &[])).is_err());
-            handle.rollback_transaction().unwrap();
+            ready(handle.rollback_transaction()).unwrap();
         } else {
             assert!(matches!(handle.current_transaction, TransactionState::Idle));
         }

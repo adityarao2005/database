@@ -8,8 +8,14 @@ The `engine` crate now provides the generic `Client<E>`, `Engine`,
 storage; `in-memory-storage` provides a serial implementation and `file-storage`
 provides paged persistence with a bounded buffer pool. See the
 [file storage design](./file_storage.md) for publication, locking and durability
-limits. Interrupted commits recover through alternating commit roots; remote execution remains deferred. The diagrams below describe the intended
-architecture; backend-specific classes may still be design targets.
+limits. Interrupted commits recover through alternating commit roots.
+The diagrams below include planned components.
+
+The [remote engine](../../remote-engine/README.md) uses a replaceable connector.
+The [gRPC connector and exporter](../../grpc/README.md) use the
+[v1 codec](../../protocol/README.md). The [standalone server](../../server/README.md)
+exports one configured local engine. The [remote design](./remote_sql_db.md)
+describes the session and result lifetimes.
 
 Current execution returns `ResultSet` values with owned row cursors and column
 metadata. Local results use bounded temporary-file spooling. Operation-specific
@@ -73,8 +79,8 @@ classDiagram
 `Connection<'engine, H: ConnectionHandle>` is a public struct wrapping a backend-specific
 session handle. `H` is the connection handle created by the engine, not the engine
 type. For example, `Client<LocalEngine>` opens a
-`Connection<LocalConnectionHandle>`, while `Client<RemoteEngine>` opens a
-`Connection<RemoteConnectionHandle>`. Rust infers these types at call sites.
+`Connection<LocalConnectionHandle>`, while `Client<RemoteEngine<C>>` opens a
+`Connection<RemoteConnection<C::Session>>`. Rust infers these types at call sites.
 Dispatch is at compile time; boxed trait objects are not required.
 
 `Engine::connect` returns the connection wrapper directly. Its lifetime borrows
@@ -184,14 +190,14 @@ be managed by the backend; a session whose cleanup fails must not be reused.
 
 ### Completion and cleanup
 
-`ConnectionHandle::commit_transaction` is async and returns
-`Result<(), TransactionError>`; `rollback_transaction` is synchronous and returns
-the same result type. Public consuming `Transaction::commit` and `rollback` are
-both async. There is no separate `Completion` return type in the current API.
+The backend methods `commit_transaction` and `rollback_transaction` both await
+confirmation and return `Result<(), TransactionError>`. Backend implementations
+also provide a synchronous `request_rollback` hook that accepts responsibility
+for cleanup when an unfinished transaction guard is dropped.
 
-An unpolled public completion future owns an unfinished transaction guard;
-dropping that future invokes rollback. Once commit is polled, the guard sets its
-`finished` flag before awaiting the backend so it cannot trigger duplicate cleanup.
+An unpolled public completion future owns an unfinished transaction guard.
+Dropping that future requests rollback. On first poll of either completion,
+the guard sets `finished` before awaiting the backend to prevent duplicate cleanup.
 The local backend removes its provider transaction and marks the session unusable
 before awaiting commit. Success restores idle; a failed or cancelled provider
 commit leaves the session unusable, with the outcome potentially uncertain.
@@ -277,7 +283,11 @@ Local storage means that the storage of the database data is bound to the curren
 
 ### Remote Storage
 
-Remote storage means there is an instance of the database running a specific protocol on the network. On the other end of the network would be local storage or a custom engine which stores this another way. This requires an instance of the "standalone" sql db to be running at an address. More info about this [here](./remote_sql_db.md).
+The standalone server exports one configured embedded engine over a
+port. `RemoteEngine<C>` forwards the same client/session API through a connector.
+The first connector uses gRPC and Protobuf.
+The [remote design](./remote_sql_db.md) specifies ownership, paging, cancellation,
+unknown outcomes and the rollback contract.
 
 ## API template tests
 

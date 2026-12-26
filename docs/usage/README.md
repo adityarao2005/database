@@ -90,9 +90,40 @@ limits. The example leaves the database file at the supplied path.
 
 ## Standalone and remote execution
 
-There is no standalone server binary or network protocol implementation yet.
-`remote-engine` remains a scaffold. The intended architecture is described in the
-[design overview](../design/README.md).
+Start `cargo run -p database-server -- --memory` and wait for the server's
+`LISTENING` line. In a second terminal, run
+`cargo run -p database-server --example client`. The example creates its own
+table in a transaction and rolls back after the query. See the
+[server guide](../../server/README.md) for file storage, TLS and tokens.
+The [gRPC bindings](../../grpc/README.md) and [protocol library](../../protocol/README.md)
+build with a bundled Protobuf compiler.
+
+The [remote engine](../../remote-engine/README.md) accepts a connector.
+With a compatible service already running, use a Tokio runtime with timers
+enabled and provide a configured channel. This example assumes a plaintext
+loopback service and an existing `users` table.
+
+```rust,ignore
+use database_grpc::GrpcConnector;
+use engine::{Client, connection::Executable, helpers::Value};
+use remote_engine::RemoteEngine;
+use tonic::transport::Endpoint;
+
+let channel = Endpoint::from_static("http://127.0.0.1:50051").connect().await?;
+let client = Client::new(RemoteEngine::new(GrpcConnector::new(channel)));
+let mut connection = client.connect().await?;
+let mut tx = connection.begin_transaction().await?;
+tx.execute("DELETE FROM users WHERE id = ?", &[Value::Int(42)]).await?;
+tx.rollback().await?;
+```
+
+An explicit rollback waits for confirmation. Dropping the guard queues
+rollback and later operations wait for that cleanup. A lost commit confirmation
+leaves the outcome uncertain. Reconcile it before retrying a write.
+
+Run `cargo test -p remote-engine -p database-grpc -p database-server` for a
+JSON Lines connector, gRPC bindings and end-to-end tests. The tests start
+their own services on OS-assigned loopback ports.
 
 ## Implementing a storage provider
 

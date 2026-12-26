@@ -8,6 +8,8 @@ use std::{
     task::{Context, Poll},
 };
 
+use super::limits::Reservation;
+use chrono::{NaiveTime, Timelike};
 use engine::helpers::{
     Value,
     errors::{ExecutionError, RowStreamError},
@@ -44,6 +46,7 @@ impl Drop for TempPath {
 pub(super) struct Writer {
     file: BufWriter<File>,
     path: TempPath,
+    reservation: Option<Reservation>,
     count: u64,
     width: usize,
     max_text: u64,
@@ -52,17 +55,39 @@ pub(super) struct Writer {
 pub(super) struct Reader {
     file: BufReader<File>,
     _path: TempPath,
+    _reservation: Option<Reservation>,
     remaining: u64,
     width: usize,
     max_text: u64,
 }
 
 pub(super) fn error(error: io::Error) -> ExecutionError {
-    ExecutionError::Backend(format!("temporary result I/O: {error}"))
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            ExecutionError::ResourceExhausted(error.to_string())
+        }
+        _ => ExecutionError::Backend(format!("temporary result I/O: {error}")),
+    }
+}
+
+impl Write for Writer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // Reserve before buffering so every tag, length prefix and payload
+        // counts even when the file has not reached its first flush.
+        if let Some(reservation) = &mut self.reservation {
+            reservation.grow(data.len() as u64)?;
+        }
+        self.file.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 impl Writer {
-    pub fn new(width: usize) -> io::Result<Self> {
+    pub fn new(width: usize, reservation: Option<Reservation>) -> io::Result<Self> {
         for _ in 0..100 {
             let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir()
@@ -81,6 +106,7 @@ impl Writer {
                     return Ok(Self {
                         file: BufWriter::new(file),
                         path: TempPath(path),
+                        reservation,
                         count: 0,
                         width,
                         max_text: 0,
@@ -109,11 +135,10 @@ impl Writer {
             let length = match value {
                 Value::String(s) => s.len(),
                 Value::Date(d) => d.to_string().len(),
-                Value::Time(t) => t.to_string().len(),
                 _ => 0,
             };
             self.max_text = self.max_text.max(length as u64);
-            write_value(&mut self.file, value)?;
+            write_value(self, value)?;
         }
         self.count += 1;
         Ok(())
@@ -131,6 +156,7 @@ impl Writer {
         Ok(Reader {
             file: BufReader::new(file),
             _path: self.path,
+            _reservation: self.reservation,
             remaining: self.count,
             width: self.width,
             max_text: self.max_text,
@@ -191,7 +217,8 @@ fn write_value(writer: &mut impl Write, value: &Value) -> io::Result<()> {
         }
         Value::Time(t) => {
             writer.write_all(&[6])?;
-            write_text(writer, &t.to_string())
+            writer.write_all(&t.num_seconds_from_midnight().to_le_bytes())?;
+            writer.write_all(&t.nanosecond().to_le_bytes())
         }
         _ => Err(corrupt("unsupported spool value")),
     }
@@ -233,11 +260,15 @@ fn read_value(reader: &mut impl Read, max_text: u64) -> io::Result<Value> {
                 .parse()
                 .map_err(|_| corrupt("invalid spool date"))?,
         ),
-        6 => Value::Time(
-            read_text(reader, max_text)?
-                .parse()
-                .map_err(|_| corrupt("invalid spool time"))?,
-        ),
+        6 => {
+            let seconds = u32::from_le_bytes(bytes(reader)?);
+            let nanos = u32::from_le_bytes(bytes(reader)?);
+            Value::Time(
+                NaiveTime::from_num_seconds_from_midnight_opt(seconds, 0)
+                    .and_then(|t| t.with_nanosecond(nanos))
+                    .ok_or_else(|| corrupt("invalid spool time"))?,
+            )
+        }
         _ => return Err(corrupt("invalid spool value tag")),
     })
 }
@@ -255,8 +286,9 @@ mod tests {
             Value::String("é日\0".into()),
             Value::Date("2026-12-25".parse().unwrap()),
             Value::Time("12:30:00.123".parse().unwrap()),
+            Value::Time(NaiveTime::MIN.with_nanosecond(1_999_999_999).unwrap()),
         ];
-        let mut writer = Writer::new(values.len()).unwrap();
+        let mut writer = Writer::new(values.len(), None).unwrap();
         let path = writer.path.0.clone();
         writer.append(&values).unwrap();
         let mut reader = writer.finish().unwrap();
@@ -268,12 +300,12 @@ mod tests {
     }
     #[test]
     fn test_failed_production_and_truncated_delivery_cleanup() {
-        let mut writer = Writer::new(1).unwrap();
+        let mut writer = Writer::new(1, None).unwrap();
         let path = writer.path.0.clone();
         assert!(writer.append(&[Value::Float(f64::NAN)]).is_err());
         drop(writer);
         assert!(!path.exists());
-        let mut writer = Writer::new(1).unwrap();
+        let mut writer = Writer::new(1, None).unwrap();
         writer.append(&[Value::Int(4)]).unwrap();
         let path = writer.path.0.clone();
         let mut reader = writer.finish().unwrap();

@@ -150,7 +150,7 @@ impl MockHandle<'_> {
         } else {
             state.rollback_error.clone()
         };
-        let result = match self.pending.take() {
+        match self.pending.take() {
             None => Err(TransactionError::InvalidState(
                 "no active transaction".into(),
             )),
@@ -166,9 +166,23 @@ impl MockHandle<'_> {
                     Ok(())
                 }
             },
+        }
+    }
+    async fn finish_confirmed(&mut self, commit: bool) -> Result<(), TransactionError> {
+        self.finish(commit)?;
+        let confirmation = {
+            let mut state = self.engine.state.lock().unwrap();
+            if !state.defer_completion {
+                return Ok(());
+            }
+            // The mock has already applied the work. Only its acknowledgement waits.
+            let (sender, receiver) = oneshot::channel();
+            state.completions.push(sender);
+            receiver
         };
-
-        result
+        confirmation
+            .await
+            .unwrap_or(Err(TransactionError::CompletionLost))
     }
 }
 #[async_trait]
@@ -189,28 +203,21 @@ impl ConnectionHandle for MockHandle<'_> {
         Ok(())
     }
     async fn commit_transaction(&mut self) -> Result<(), TransactionError> {
-        let result = self.finish(true);
-        let completion = {
-            let mut state = self.engine.state.lock().unwrap();
-            if state.defer_completion && result.is_ok() {
-                // Work is already done; only its confirmation is deferred.
-                let (sender, receiver) = oneshot::channel();
-                state.completions.push(sender);
-                Some(receiver)
-            } else {
-                None
-            }
-        };
-        if let Some(completion) = completion {
-            completion
-                .await
-                .unwrap_or(Err(TransactionError::CompletionLost))
-        } else {
-            result
-        }
+        self.finish_confirmed(true).await
     }
-    fn rollback_transaction(&mut self) -> Result<(), TransactionError> {
-        self.finish(false)
+    async fn rollback_transaction(&mut self) -> Result<(), TransactionError> {
+        self.finish_confirmed(false).await
+    }
+    fn request_rollback(&mut self) {
+        self.engine
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .push("request_rollback");
+        if self.pending.is_some() {
+            let _ = self.finish(false);
+        }
     }
 }
 fn count(engine: &MockEngine, event: &str) -> usize {
@@ -367,6 +374,7 @@ fn completion_failures_do_not_trigger_duplicate_cleanup() {
             assert!(result.is_err());
             assert_eq!(count(&engine, "commit"), usize::from(commit));
             assert_eq!(count(&engine, "rollback"), usize::from(!commit));
+            assert_eq!(count(&engine, "request_rollback"), 0);
             assert!(matches!(
                 conn.execute("SELECT", &[]).await,
                 Err(ExecutionError::ConnectionLost(_))
@@ -400,14 +408,54 @@ fn cancelling_completion_wait_does_not_cancel_work_or_repeat_cleanup() {
 }
 
 #[test]
-fn dropping_unpolled_commit_future_rolls_back() {
+fn dropping_an_unpolled_completion_requests_rollback_once() {
     run(async {
-        let engine = MockEngine::default();
-        let mut conn = engine.connect().await.unwrap();
-        let tx = conn.begin_transaction().await.unwrap();
-        drop(tx.commit());
-        assert_eq!(count(&engine, "commit"), 0);
-        assert_eq!(count(&engine, "rollback"), 1);
+        for commit in [true, false] {
+            let engine = MockEngine::default();
+            engine.state.lock().unwrap().defer_completion = true;
+            let mut conn = engine.connect().await.unwrap();
+            let tx = conn.begin_transaction().await.unwrap();
+            if commit {
+                drop(tx.commit());
+            } else {
+                drop(tx.rollback());
+            }
+            assert_eq!(count(&engine, "commit"), 0);
+            assert_eq!(count(&engine, "request_rollback"), 1);
+            assert_eq!(count(&engine, "rollback"), 1);
+            assert!(engine.state.lock().unwrap().completions.is_empty());
+        }
+    });
+}
+
+#[test]
+fn explicit_rollback_awaits_confirmation_and_cancellation_never_repeats_it() {
+    run(async {
+        for cancel in [true, false] {
+            let engine = MockEngine::default();
+            engine.state.lock().unwrap().defer_completion = true;
+            let mut conn = engine.connect().await.unwrap();
+            let mut tx = conn.begin_transaction().await.unwrap();
+            tx.execute("INSERT ?", &[Value::Int(8)]).await.unwrap();
+            let mut rollback = Box::pin(tx.rollback());
+            assert!(
+                rollback
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let sender = engine.state.lock().unwrap().completions.pop().unwrap();
+            if cancel {
+                drop(rollback);
+                assert!(sender.send(Ok(())).is_err());
+            } else {
+                sender.send(Ok(())).unwrap();
+                rollback.await.unwrap();
+            }
+            assert_eq!(count(&engine, "request_rollback"), 0);
+            assert_eq!(count(&engine, "rollback"), 1);
+            assert!(ids(&mut conn).await.is_empty());
+        }
     });
 }
 
@@ -421,7 +469,7 @@ fn dropped_transaction_schedules_rollback_before_connection_close() {
         drop(conn);
         assert_eq!(
             engine.state.lock().unwrap().events,
-            vec!["connect", "begin", "rollback"]
+            vec!["connect", "begin", "request_rollback", "rollback"]
         );
     });
 }

@@ -27,11 +27,11 @@ pub trait Executable: Send {
 
 /// Backend implementation of one logical database session.
 ///
-/// Commit is awaited; backend rollback is synchronous. Constructing an async
-/// begin/commit future does not start it. Once a polled commit takes ownership,
-/// cancellation must either finish safely or discard unpublished work and release
-/// resources; it must not leave a reusable session with uncertain state. Backends
-/// serialize subsequent work behind any pending cleanup, or invalidate the session.
+/// Constructing a begin, commit or rollback future does not start it. Once a
+/// completion future is polled the backend owns cleanup, even if the caller
+/// cancels its wait. Finish safely or discard unpublished work and release
+/// resources. Serialize subsequent work behind pending cleanup or invalidate
+/// the session if safe reuse cannot be established.
 /// Cancellation of startup must likewise leave no untracked transaction/resources.
 /// The wrappers do not schedule independent work or enforce provider cleanup.
 #[async_trait]
@@ -41,8 +41,14 @@ pub trait ConnectionHandle: Executable {
     /// Commits the active transaction, awaiting the backend result.
     /// Cancellation after ownership transfer must preserve the cleanup contract.
     async fn commit_transaction(&mut self) -> Result<(), TransactionError>;
-    /// Rolls back the active transaction synchronously, returning its outcome.
-    fn rollback_transaction(&mut self) -> Result<(), TransactionError>;
+    /// Roll back the active transaction and await confirmation. Take ownership
+    /// of cleanup before the first suspension point.
+    async fn rollback_transaction(&mut self) -> Result<(), TransactionError>;
+    /// Accept responsibility for rollback when an unfinished guard is dropped.
+    /// This hook cannot await I/O. Complete cleanup locally or arrange for it
+    /// to finish independently. A failed handoff must invalidate the session.
+    /// Repeated requests must not roll back the same transaction twice.
+    fn request_rollback(&mut self);
 }
 
 /// An owned session wrapping a backend-specific handle.
@@ -90,8 +96,8 @@ impl<H: ConnectionHandle> Executable for Connection<'_, H> {
 
 /// An exclusive transaction guard created by [`Connection::begin_transaction`].
 ///
-/// Commit and rollback consume the guard. Dropping an unfinished guard invokes
-/// synchronous backend rollback; backends own resource cleanup and session safety.
+/// Commit and rollback consume the guard. Dropping an unfinished guard requests
+/// rollback without waiting for confirmation. Backends own cleanup and session safety.
 /// Rollback failures during drop cannot be returned to the caller.
 ///
 /// A live transaction prevents other operations on the connection:
@@ -116,7 +122,7 @@ impl<H: ConnectionHandle> Executable for Connection<'_, H> {
 /// ```
 pub struct Transaction<'conn, H: ConnectionHandle> {
     handle: &'conn mut H,
-    // True after commit cleanup responsibility transfers, or rollback returns.
+    // True once a completion operation transfers cleanup to the backend.
     finished: bool,
 }
 
@@ -156,26 +162,35 @@ impl<'conn, H: ConnectionHandle> Transaction<'conn, H> {
         self.handle.commit_transaction().await
     }
 
-    /// Consumes the guard and invokes synchronous backend rollback when polled.
+    /// Consumes the guard and awaits backend confirmation of rollback.
     ///
-    /// Dropping this future before polling also drops the unfinished guard and
-    /// requests rollback. The backend call has no async suspension point.
+    /// Dropping this future before polling requests rollback through the guard.
+    /// Once polled the backend owns cleanup even if this wait is cancelled.
+    /// The future holds the exclusive connection borrow until it completes or
+    /// is dropped.
+    ///
+    /// ```compile_fail
+    /// use engine::connection::{Connection, ConnectionHandle, Executable};
+    /// async fn rollback_borrows<H: ConnectionHandle>(conn: &mut Connection<'_, H>) {
+    ///     let tx = conn.begin_transaction().await.unwrap();
+    ///     let rollback = tx.rollback();
+    ///     conn.execute("SELECT 1", &[]).await.unwrap();
+    ///     rollback.await.unwrap();
+    /// }
+    /// ```
     ///
     /// # Errors
     /// Returns a backend transaction error if rollback fails.
     pub async fn rollback(mut self) -> Result<(), TransactionError> {
-        let value = self.handle.rollback_transaction();
         self.finished = true;
-        return value;
+        self.handle.rollback_transaction().await
     }
 }
 
 impl<H: ConnectionHandle> Drop for Transaction<'_, H> {
     fn drop(&mut self) {
         if !self.finished {
-            // If the transaction is dropped without explicitly committing or rolling back,
-            // we should roll it back to ensure data consistency.
-            let _ = self.handle.rollback_transaction();
+            self.handle.request_rollback();
         }
     }
 }

@@ -165,3 +165,35 @@ full row scan. Index entries, matching row-ID lists, mutation/rebuild workspace
 and catalog metadata scale with database/query size; only page-cache frames and
 local result/sort batches have hard bounds. Incremental index maintenance,
 on-disk B-tree pages and compaction/reclamation remain future work.
+
+### Combined row, key and index recovery (#33)
+
+The test-only [recovery suite](../../file-storage/src/recovery_tests.rs) runs 13
+interruption/cleanup cases with both one- and two-frame caches (26 child-process
+runs). Each candidate transaction renames the main table/column, updates/deletes/
+inserts rows, replaces a composite index and unique constraint, and replaces an
+auxiliary table with its own key/index. A retained exact index makes the catalog
+span pages; large row payloads exercise fragmented row chains and eviction.
+
+Cases cover a partial row write, exit with fully staged private work, a partial
+private catalog write, pre-publication exit, a torn root, complete root write
+before sync, root sync before in-memory publication, confirmed commit, rollback,
+drop and commit errors before/after publication. Unpublished/rolled-back work
+must recover the complete old catalog; synced work must recover the complete
+new one. A complete unsynced root or lost confirmation permits either complete
+version, rather than any mixture of names, keys, index definitions and rows.
+
+Reopening must not rewrite the file, and index rebuilding must perform no database
+writes. Tests check stable IDs and exact catalog membership, compare exact and
+prefix/range lookup results with filtered physical scans, and compare indexed
+SQL predicates with forced scans. Recovered keys and independent unique indexes
+reject duplicates while allowing multiple NULLs. Failed mutation/index-build
+candidates preserve rows, entries and allocation counters. Removing an ordinary
+index cannot disable a separate table key.
+
+Finally, each recovered manager updates/deletes/inserts again and creates another
+index, commits and is dropped. A second cold open verifies the newly persisted
+row/index state and further lookups, including absent old keys. This exercises
+continued root publication after torn writes and orphan tails. The suite reuses
+test-only fault hooks; it does not introduce a production recovery mode or claim
+physical power-loss/device-failure coverage.

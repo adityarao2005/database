@@ -682,3 +682,6 @@ fn test_public_file_commit_failure_releases_exclusion_and_invalidates_session() 
         }
     });
 }
+
+#[path = "recovery_tests.rs"]
+mod recovery;

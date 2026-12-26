@@ -182,6 +182,10 @@ The file backend persists definitions in a backward-readable catalog extension
 and rebuilds entries when opening. Index memory and rebuild workspace scale with
 indexed data; these are not on-disk B-tree pages. Mutation currently rebuilds
 indexes on the affected table, so incremental maintenance remains future work.
+The [combined recovery suite](../../file-storage/src/recovery_tests.rs) additionally
+checks that rows, key definitions and index definitions recover as one committed
+catalog, with rebuilt lookups matching physical/SQL scans and further writes
+surviving a second cold open.
 
 ## Defaults, checks, and views
 

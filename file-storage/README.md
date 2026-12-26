@@ -77,3 +77,10 @@ guard cleanup, waiter progress and file-lock release with both real providers.
 The [isolation suite](tests/isolation.rs) verifies serial read/write schedules,
 uniqueness races, atomic schema/index changes, stable cursors, cancelled waiters,
 independent databases, cloned managers and cross-thread session ordering.
+
+The [combined recovery tests](src/recovery_tests.rs) interrupt transactions that
+change rows, keys, indexes and table definitions together. They run 26 scenarios
+with one/two-frame caches, validate complete recovered catalog versions and
+lookup/scan equivalence, check uniqueness and failed-write atomicity, then commit
+more changes and verify a second cold open. These simulate process interruption
+and torn writes within the documented recovery model.

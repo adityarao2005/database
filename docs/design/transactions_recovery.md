@@ -332,7 +332,7 @@ or that process-exit tests establish all power-loss behavior.
 | Session state/guard ownership | `engine/tests/api.rs` and `local-engine/src/tests.rs` cover consumed guards, unpolled/pending commit and failures. `file-storage/tests/transaction_lifecycle.rs` runs real-provider guard/drop, unpolled completion and cancelled begin contracts, checks waiter wake/progress and verifies the file lock is released. | Future providers that suspend during commit need equivalent cleanup tests; current local commits finish synchronously once polled. |
 | Statement errors/cancellation | `local-engine/src/execution_tests.rs` covers both delivery-error/commit orderings and counts provider destruction to detect duplicate cleanup. `transaction_lifecycle.rs` cancels real scans/sorts in autocommit and explicit transactions. File unit tests cover fatal write/scan/index/validation errors, old cursor flags, manager poisoning and public failed-commit cleanup/reopen. | Full disk-exhaustion and device-failure coverage remain separate reliability work; tests inject representative errors rather than simulate every filesystem. |
 | Recovery | `file-storage/src/tests.rs` exits a child during private writes and before/during/after root publication, reopens and commits again; file contracts check corrupt/unsupported files and cross-process locking. | #30: review every publication fault boundary and legacy-format policy against this design; retain explicit limits on physical failure coverage. |
-| Indexes | `file-storage/tests/contracts.rs` shares key/index, scalar, bound and snapshot tests across providers, tests reopen and compares indexed reads with a scan. | #33: crash-recover a transaction that changes rows, index definitions and keys together; verify recovered lookup/scan equivalence and uniqueness. |
+| Indexes | `file-storage/tests/contracts.rs` shares key/index, scalar, bound and snapshot tests across providers. `file-storage/src/recovery_tests.rs` runs 26 combined mutation/publication/cleanup cases with tiny caches, then checks complete catalog versions, physical and SQL lookup/scan equivalence, key enforcement and a second cold open after further writes. | On-disk B-tree pages, incremental maintenance and new recovery formats require their own crash/rollback evidence. Existing tests simulate interruption/torn writes, not physical power loss. |
 | Isolation | `file-storage/tests/isolation.rs` verifies dirty reads/writes, repeated/predicate reads, write skew, absent-key uniqueness, atomic catalog/index visibility, stable cursors, multiple waiters, separate databases, cloned managers and cross-thread ordering on real providers. | New providers or concurrency models must supply equivalent evidence; these schedules are not a formal proof or a fairness/latency guarantee. |
 
 [#31](https://github.com/adityarao2005/database/issues/31) retains awaited commit
@@ -353,11 +353,23 @@ startup and uncertain completion have distinct retry/cleanup rules. The tests
 extend #31 cleanup coverage to anomaly and catalog/index consistency checks; they
 do not introduce MVCC, concurrent readers or a background scheduler.
 
-[#30](https://github.com/adityarao2005/database/issues/30) and
-[#33](https://github.com/adityarao2005/database/issues/33) require the remaining
-reviews/tests above; current implementation is not a reason to skip their listed
-prerequisites. Task scopes are recorded here for review; this document does not
-change GitHub issue state or imply that the dependency gates have been approved.
+[#33](https://github.com/adityarao2005/database/issues/33) has combined recovery
+regression coverage in `file-storage/src/recovery_tests.rs`. A child changes rows,
+keys, table/column names, index definitions and an auxiliary table in one storage
+transaction. Interruptions during private writes and around root publication must
+recover the old or new complete catalog according to the commit boundary. One-
+and two-frame caches force eviction; row payloads and the catalog span pages.
+After a cold open, exact/composite/prefix-range lookups agree with independently
+filtered scans and SQL indexed queries agree with forced scans. Tests also check
+NULL uniqueness, failed inserts/updates/index builds, key enforcement after
+independent index removal, and continued mutation/commit/reopen. Neither index
+entries nor a surviving manager cache can supply the recovered state: the child
+exits and the new manager rebuilds entries from persisted definitions and rows.
+
+[#30](https://github.com/adityarao2005/database/issues/30) still requires the
+publication-boundary and format-policy review above. Current implementation is
+not a reason to skip listed design prerequisites. This document records code and
+test evidence; it does not change GitHub issue state or approve dependency gates.
 
 For delivery, check documentation links and agreement with the concrete trait
 signatures, run workspace build/tests/fmt/clippy, and explain existing diagnostics.

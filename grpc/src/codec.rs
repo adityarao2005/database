@@ -7,8 +7,18 @@ use tonic::{
     codec::{DecodeBuf, Decoder, EncodeBuf, Encoder},
 };
 
-/// Both generated sides enforce the v1 ceilings before dispatch. Session
-/// owners apply any smaller negotiated limits and correlate replies.
+// Tonic's generated unary methods construct their own default codec. Scope the
+// negotiated decoder to the future polling a reply, so concurrent sessions on
+// one channel can apply different limits before Prost discards unknown fields.
+tokio::task_local! {
+    static REPLY_CODEC: Codec;
+}
+
+pub(crate) async fn with_limits<F: Future>(codec: &Codec, call: F) -> F::Output {
+    REPLY_CODEC.scope(codec.clone(), call).await
+}
+
+/// Both generated sides enforce at least the v1 ceilings before dispatch.
 #[derive(Default)]
 pub(crate) struct DatabaseCodec<T, U>(PhantomData<(T, U)>);
 
@@ -47,7 +57,11 @@ impl<T, U: WireMessage> Decoder for DatabaseCodec<T, U> {
     fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<U>, Status> {
         // Tonic has isolated one payload, including the zero-byte Empty message.
         let payload = src.copy_to_bytes(src.remaining());
-        Codec::default().decode(&payload).map(Some).map_err(status)
+        REPLY_CODEC
+            .try_with(|codec| codec.decode(&payload))
+            .unwrap_or_else(|_| Codec::default().decode(&payload))
+            .map(Some)
+            .map_err(status)
     }
 }
 

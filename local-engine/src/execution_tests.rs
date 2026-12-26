@@ -94,7 +94,7 @@ fn test_cancelled_spool_production_releases_scan_files_and_transaction() {
                 handle.current_transaction,
                 TransactionState::Aborted(_)
             ));
-            handle.rollback_transaction().unwrap();
+            ready(handle.rollback_transaction()).unwrap();
         } else {
             assert!(matches!(handle.current_transaction, TransactionState::Idle));
         }
@@ -160,7 +160,7 @@ fn test_delivery_error_aborts_originating_transaction_and_is_terminal() {
                 handle.current_transaction,
                 TransactionState::Aborted(_)
             ));
-            handle.rollback_transaction().unwrap();
+            ready(handle.rollback_transaction()).unwrap();
         }
     }
 }
@@ -228,7 +228,7 @@ fn test_cancelled_scan_rolls_back_autocommit_and_aborts_explicit_transaction() {
                 TransactionState::Aborted(_)
             ));
             assert!(ready(handle.execute("SELECT 1", &[])).is_err());
-            handle.rollback_transaction().unwrap();
+            ready(handle.rollback_transaction()).unwrap();
         } else {
             assert!(matches!(handle.current_transaction, TransactionState::Idle));
         }

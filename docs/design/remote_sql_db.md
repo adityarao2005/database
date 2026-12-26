@@ -9,8 +9,10 @@ SQL preparation/execution/storage remain in the embedded implementation.
 
 The [v1 schema](../../protocol/proto/database_v1.proto),
 [Prost codec](../../protocol/README.md) and [generated gRPC bindings](../../grpc/README.md)
-are implemented under #36. In-process tests run RPCs against a test service.
-`remote-engine` is still a scaffold. The exporter and server binary are planned.
+are implemented under #36. The [generic remote engine](../../remote-engine/README.md)
+and [gRPC connector](../../grpc/README.md) are implemented under #37. Tests use
+scripted peers over HTTP/2 loopback and in-process transports. The embedded
+engine exporter and server binary are planned.
 The [local transaction](transactions_recovery.md) and
 [result delivery](result_delivery.md) contracts remain the behavior to preserve.
 
@@ -45,14 +47,13 @@ Database paths are server configuration, never client-supplied filesystem paths.
 | `local-engine` and providers | Existing embedded behavior and serial isolation. Server execution budgets are explicit local options, not protocol parsing in storage. |
 | `remote-engine` | Generic `RemoteEngine<C>`, connection wrapper and connector/session traits using engine-owned types. No Tonic, Protobuf or SQL AST dependency. |
 | `protocol` / `database-protocol` | Versioned schema, generated message types, validation and golden tests using Prost. Independent of the runtime, transport and engine. |
-| `grpc` / `database-grpc` | Generated Tonic RPC stubs with a validated codec. Wire/value adapters, `GrpcConnector` and reusable `GrpcExporter<E>` modules are planned. |
+| `grpc` / `database-grpc` | Generated Tonic RPC stubs, validated codec, wire/value adapters, `GrpcConnector` and paged delivery. The reusable `GrpcExporter<E>` is planned. |
 | New `server` / `database-server` | Binary: configure one LocalEngine with memory/file storage, runtime, exporter, listen address, credentials and shutdown. |
 
-The crate split lets another connector implement another protocol without importing
-Protobuf into `RemoteEngine`. #37 must prove this with a test connector using a
-different encoding (JSON lines over an in-memory pipe), not just another gRPC
-endpoint. SQL and separately typed parameters cross the network; parser ASTs,
-Rust enum layouts, storage IDs and physical plans do not.
+The [JSON Lines test connector](../../remote-engine/tests/json_lines.rs) exercises
+the same client API over an in-memory pipe. The generic engine has no Protobuf
+dependency. Only SQL and separately typed parameters describe the query on
+the wire. The server owns the parser AST, storage IDs and physical plan.
 
 Use Tokio for the gRPC client/server runtime, Tonic for HTTP/2 RPC service/client
 integration, and Prost for messages. The lockfile records the compatible versions
@@ -63,7 +64,7 @@ on defaults. See [Tonic](https://docs.rs/tonic/latest/tonic/).
 
 ## Connector and confirmed rollback
 
-The intended generic surface is approximately:
+The [connector traits](../../remote-engine/src/lib.rs) have the following shape.
 
 ```rust,ignore
 #[async_trait]
@@ -88,9 +89,9 @@ connection still borrows the engine through the existing lifetime witness.
 A result source owns the connector/channel resources it needs without borrowing
 that connection. SQL is not interpolated or parsed on the remote client.
 
-The current `ConnectionHandle::rollback_transaction` is synchronous. It cannot
-report a confirmed network rollback without blocking a runtime thread or falsely
-calling enqueue success a completed rollback. Select this amendment for #37:
+Explicit rollback must report the server's confirmation. Guard drop must hand
+off cleanup without waiting on the network. The backend API separates these
+operations.
 
 ```rust,ignore
 #[async_trait]
@@ -109,20 +110,24 @@ poll. Remote rollback transfers work to its session actor before the first
 await; cancellation of its observer cannot cancel cleanup. Dropping an unpolled
 completion future still drops its unfinished guard and requests rollback.
 
-The drop hook never waits for network I/O. It records pending cleanup and signals
-the actor through a reserved cleanup/control slot. Later session work waits for
-successful acknowledgement; failure makes the connection unusable. If enqueue
-fails or the runtime stops, mark the connection unusable, request session closure
-best-effort and rely on server lease expiry for abandoned work. A failed enqueue
-must never leave an apparently idle reusable connection. Connection-handle drop
-similarly requests close. These requests are idempotent and cannot undo a commit
-that already crossed its ownership-transfer boundary.
+An active transaction has exclusive access to its connection. The gRPC session
+uses that guarantee to hand off completion immediately through a one-slot queue.
+If the handoff fails, the sender closes and the connection becomes unusable.
+The worker finishes transferred completions before reading another command.
+It cancels the session on loss of confirmation. Dropping the connection closes
+the sender, and the worker sends an ordered close after any pending completion.
+Closing the runtime can prevent delivery of cleanup requests, so the server
+must expire abandoned sessions.
 
-This is a source change for backend trait implementors, to be implemented with
-updated local/mock/compile-fail tests in #37. It is not the current signature and
-does not reintroduce the superseded `Completion` API. Generic `remote-engine`
-remains runtime independent; `GrpcConnector` requires an explicitly available
-Tokio runtime for its actors and reports invalid configuration if none is available.
+Backend implementors must provide both rollback methods. Local storage still
+rolls back synchronously. The generic engine is runtime independent.
+`GrpcConnector` requires a running Tokio runtime with timers enabled and
+reports invalid configuration when opened outside Tokio.
+
+The opening task retains an outstanding handshake so it can close a late
+session after the caller cancels. Session and result renewals run independently.
+Cleanup can interrupt a pending renewal. The connector checks negotiated limits
+while decoding unary replies, before Protobuf can discard unknown fields.
 
 ## Service and ownership
 
@@ -209,8 +214,9 @@ well. Malformed authenticated protocol commands close the session rather than
 leave a live transaction eligible for an unsafe later commit.
 
 Each client session actor owns ordinary RPC ordering and cleanup independently
-of a dropped caller future. Before executing/committing it observes the
-origin-generation delivery-failure flag. A failure observed while the transaction
+of a dropped caller future. Before handing off execution or commit, the generic
+remote handle checks the delivery-failure flag for the current transaction.
+A failure observed while the transaction
 is active prevents another statement and makes commit perform confirmed rollback
 then return `InvalidState`. Once commit ownership transfers, a later row-delivery
 signal cannot veto it. Server-side spool errors also trigger the embedded result's
@@ -424,9 +430,9 @@ regressions, not evidence that the unimplemented network path already works.
 | Issue | Concrete delivery under this design |
 | --- | --- |
 | #36 | Implemented the schema, runtime-independent Prost codec, validation and generated Tonic stubs. Tests cover compatibility, malformed inputs, limits, scalar round trips, session checks and in-process RPC framing. |
-| #37 | Replace the remote scaffold with generic connector/session adapters. Implement the async-confirmed rollback/drop-request amendment across engine/local/mock implementations and preserve lifecycle tests. Prove replacement with a different-encoding test connector. |
+| #37 | Implemented generic connector/session adapters, confirmed rollback, guard cleanup, JSON Lines tests and the default gRPC client. [Session tests](../../grpc/tests/session.rs) and the [loopback test](../../grpc/tests/connector.rs) cover the connector against scripted peers. |
 | #38 | Build reusable exporter/session/result workers and the standalone Tokio binary. Add execution budgets, control cancellation, leases, authentication/TLS, configuration and graceful shutdown; prove owner progress under queued begins and slow result consumers. |
-| #39 | Implement the gRPC connector and paged row source, actor ordering, phase/generation checks and drop cleanup; no command replay after uncertainty. |
+| #39 | Integrate the gRPC client with the real exporter. Verify deadlines, authentication, lease expiry, cancellation, paging and uncertain transaction outcomes with live database sessions. |
 | #40 | Ship embedded-exporter/server/client examples and run the shared SQL suite remotely over both providers, plus malformed/oversized frames, cancellation, retry suppression, paging replay, lease expiry, TLS/auth and shutdown tests. |
 
 Run the wire contract tests from the repository root. The protocol build script
@@ -434,5 +440,5 @@ uses a bundled compiler. The transport build script reads the resulting descript
 and imports the protocol crate's message types directly.
 
 ```sh
-cargo test --locked -p database-protocol -p database-grpc
+cargo test --locked -p database-protocol -p remote-engine -p database-grpc
 ```

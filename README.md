@@ -13,9 +13,10 @@ interrupted commits through copy-on-write pages and alternating commit roots.
 See the [SQL subset](./docs/design/sql_preparation.md) and
 [storage limits](./docs/design/file_storage.md).
 
-The [v1 protocol library](./protocol/README.md) and [gRPC bindings](./grpc/README.md)
-support message validation and in-process RPC tests. Remote SQL execution and
-the standalone server are still planned.
+The [remote engine](./remote-engine/README.md) uses the same client API over
+a replaceable connector. The [gRPC connector](./grpc/README.md) speaks the
+[v1 protocol](./protocol/README.md) and is tested against a loopback service.
+The embedded engine exporter and standalone server are still planned.
 
 ## Design Docs
 

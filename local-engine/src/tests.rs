@@ -334,7 +334,7 @@ fn assert_unusable(handle: &mut LocalConnectionHandle<'_, MockStorage>) {
         Err(TransactionError::InvalidState(_))
     ));
     assert!(matches!(
-        handle.rollback_transaction(),
+        ready(handle.rollback_transaction()),
         Err(TransactionError::InvalidState(_))
     ));
     assert!(matches!(
@@ -354,10 +354,10 @@ fn test_successful_completion_allows_another_transaction() {
     ready(handle.commit_transaction()).unwrap();
     assert!(matches!(handle.current_transaction, TransactionState::Idle));
     ready(handle.begin_transaction()).unwrap();
-    handle.rollback_transaction().unwrap();
+    ready(handle.rollback_transaction()).unwrap();
     assert!(matches!(handle.current_transaction, TransactionState::Idle));
     ready(handle.begin_transaction()).unwrap();
-    handle.rollback_transaction().unwrap();
+    ready(handle.rollback_transaction()).unwrap();
     assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 1);
     assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 2);
 }
@@ -375,7 +375,7 @@ fn test_begin_rejects_nested_transaction_without_replacing_it() {
         TransactionState::Active(_)
     ));
     assert_eq!(engine.storage_manager.begins.load(Ordering::SeqCst), 1);
-    handle.rollback_transaction().unwrap();
+    ready(handle.rollback_transaction()).unwrap();
 }
 #[test]
 fn test_failed_begin_preserves_idle() {
@@ -397,12 +397,12 @@ fn test_completion_without_transaction_preserves_idle() {
     ));
     assert!(matches!(handle.current_transaction, TransactionState::Idle));
     assert!(matches!(
-        handle.rollback_transaction(),
+        ready(handle.rollback_transaction()),
         Err(TransactionError::InvalidState(_))
     ));
     assert!(matches!(handle.current_transaction, TransactionState::Idle));
     ready(handle.begin_transaction()).unwrap();
-    handle.rollback_transaction().unwrap();
+    ready(handle.rollback_transaction()).unwrap();
     assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 0);
 }
 #[test]
@@ -426,8 +426,25 @@ fn test_failed_rollback_poisons_connection_and_preserves_error() {
     });
     let mut handle = LocalConnectionHandle::new(&engine);
     ready(handle.begin_transaction()).unwrap();
-    assert_eq!(handle.rollback_transaction(), Err(failure()));
+    assert_eq!(ready(handle.rollback_transaction()), Err(failure()));
     assert_unusable(&mut handle);
+    assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+}
+#[test]
+fn test_failing_drop_cleanup_prevents_reuse() {
+    let engine = engine(MockStorage {
+        rollback: Outcome::Error,
+        ..Default::default()
+    });
+    let mut connection = ready(engine.connect()).unwrap();
+    let tx = ready(connection.begin_transaction()).unwrap();
+    drop(tx);
+    assert!(matches!(
+        ready(connection.execute("SELECT 1", &[])),
+        Err(ExecutionError::ConnectionLost(_))
+    ));
+    drop(connection);
+    assert_eq!(engine.storage_manager.begins.load(Ordering::SeqCst), 1);
     assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
 }
 #[test]
@@ -453,17 +470,22 @@ fn test_cancelled_pending_commit_leaves_connection_unusable() {
     assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 0);
 }
 #[test]
-fn test_dropping_unpolled_commit_keeps_transaction_active() {
+fn test_unpolled_handle_completions_leave_transaction_for_drop_cleanup() {
     let engine = engine(MockStorage::default());
     let mut handle = LocalConnectionHandle::new(&engine);
     ready(handle.begin_transaction()).unwrap();
     drop(handle.commit_transaction());
+    drop(handle.rollback_transaction());
     assert!(matches!(
         handle.current_transaction,
         TransactionState::Active(_)
     ));
     assert_eq!(engine.storage_manager.commits.load(Ordering::SeqCst), 0);
-    handle.rollback_transaction().unwrap();
+    assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 0);
+    handle.request_rollback();
+    handle.request_rollback();
+    assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
+    assert!(matches!(handle.current_transaction, TransactionState::Idle));
 }
 
 #[test]
@@ -593,7 +615,7 @@ fn test_aborted_transaction_rejects_begin_and_commit_rolls_back() {
     assert!(matches!(handle.current_transaction, TransactionState::Idle));
     assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
     ready(handle.begin_transaction()).unwrap();
-    handle.rollback_transaction().unwrap();
+    ready(handle.rollback_transaction()).unwrap();
 }
 
 #[test]
@@ -605,7 +627,7 @@ fn test_failed_aborted_rollback_preserves_error_and_prevents_reuse() {
     let mut handle = LocalConnectionHandle::new(&engine);
     ready(handle.begin_transaction()).unwrap();
     abort(&mut handle);
-    assert_eq!(handle.rollback_transaction(), Err(failure()));
+    assert_eq!(ready(handle.rollback_transaction()), Err(failure()));
     assert_unusable(&mut handle);
     assert_eq!(engine.storage_manager.rollbacks.load(Ordering::SeqCst), 1);
 }

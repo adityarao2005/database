@@ -118,6 +118,26 @@ impl<'engine, SM: StorageManager> LocalConnectionHandle<'engine, SM> {
             };
         }
     }
+
+    // Local storage releases its transaction in one synchronous call, including
+    // on guard drop. Keep the session unusable if the provider fails cleanup.
+    fn rollback_now(&mut self) -> Result<(), TransactionError> {
+        self.observe_stream_failure();
+        let state = std::mem::replace(&mut self.current_transaction, TransactionState::Unusable);
+        match state {
+            TransactionState::Active(tx) | TransactionState::Aborted(tx) => {
+                tx.rollback()?;
+                self.current_transaction = TransactionState::Idle;
+                Ok(())
+            }
+            other => {
+                self.current_transaction = other;
+                Err(TransactionError::InvalidState(
+                    "Not in a transaction".into(),
+                ))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -156,7 +176,7 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
         if matches!(self.current_transaction, TransactionState::Aborted(_)) {
             // Public commit consumes its guard, so rejected commits must also
             // clean up the aborted transaction before the session can be reused.
-            self.rollback_transaction()?;
+            self.rollback_now()?;
             return Err(TransactionError::InvalidState(
                 "Transaction has been aborted; changes rolled back".into(),
             ));
@@ -180,28 +200,12 @@ impl<'engine, SM: StorageManager> ConnectionHandle for LocalConnectionHandle<'en
         }
     }
 
-    fn rollback_transaction(&mut self) -> Result<(), TransactionError> {
-        self.observe_stream_failure();
-        if !matches!(
-            self.current_transaction,
-            TransactionState::Active(_) | TransactionState::Aborted(_)
-        ) {
-            return Err(TransactionError::InvalidState(
-                "Not in a transaction".into(),
-            ));
-        }
+    async fn rollback_transaction(&mut self) -> Result<(), TransactionError> {
+        self.rollback_now()
+    }
 
-        let state = std::mem::replace(&mut self.current_transaction, TransactionState::Unusable);
-        match state {
-            TransactionState::Active(tx) | TransactionState::Aborted(tx) => {
-                tx.rollback()?;
-                self.current_transaction = TransactionState::Idle;
-                Ok(())
-            }
-            _ => Err(TransactionError::InvalidState(String::from(
-                "Not in a transaction",
-            ))),
-        }
+    fn request_rollback(&mut self) {
+        let _ = self.rollback_now();
     }
 }
 

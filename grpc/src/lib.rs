@@ -1,4 +1,4 @@
-//! Low-level gRPC bindings for database.v1.
+//! Client connector and gRPC bindings for database.v1.
 //!
 //! [`client`] and [`server`] configure the transport limits on the generated
 //! stubs. Callers supply a Tonic transport and a service implementation.
@@ -6,6 +6,10 @@
 use tonic::codegen::{Body, Bytes, StdError};
 
 mod codec;
+mod connector;
+mod values;
+
+pub use connector::{GrpcConnector, GrpcSession};
 
 tonic::include_proto!("database.v1");
 

@@ -7,6 +7,10 @@ local engine. The first version supports tables, renames, batched row CRUD,
 NOT NULL, primary keys, unique constraints and user-visible indexes. Views,
 foreign keys and checks return explicit unsupported-operation errors.
 
+The [#29 transaction and recovery design](transactions_recovery.md) defines the
+shared isolation, cancellation and lock-order baseline and tracks remaining
+#30–#33 verification. This document owns the file format and crash model.
+
 ## Pages, catalog and cache
 
 Files contain fixed 4096-byte pages, little-endian fields, explicit magic/version
@@ -48,8 +52,11 @@ the resulting table, including duplicates within a batch.
 Commit appends a new catalog chain, flushes dirty pages, calls sync_all, writes
 the alternate root with an incremented generation, then sync_all again. Only
 then does it replace the manager's committed catalog. Read-only commits do not
-publish a new root. Disk errors poison the manager; callers must drop/reopen it
-rather than continue from an uncertain state. The commit body uses synchronous
+publish a new root. A transaction-local flag latches fatal operation/cursor errors.
+After a busy-pool `Conflict`, reads/writes reject further work and commit discards
+the transaction with `InvalidState`; rollback/drop remain available. This does
+not poison the manager. Disk errors additionally poison the manager; callers
+must drop/reopen it rather than continue from an uncertain state. The commit body uses synchronous
 I/O and has no cancellation point after publication starts.
 
 Rollback/drop discards the private catalog without publishing. Orphan private
@@ -60,6 +67,16 @@ pool and immutable directory, and may outlive a transaction; they keep the file
 lock alive until dropped.
 
 ## Open, locks and durability limits
+
+The [#32 isolation suite](../../file-storage/tests/isolation.rs) verifies the
+transaction-wide serial model against both memory and file providers. Queued
+sessions observe committed catalog/row/index state only after acquiring exclusion;
+read-only transactions also block writers. File-manager clones share that
+exclusion even through different engines, while separate files are independent.
+The tests include rollback/drop, multiple waiter cancellation, cross-thread
+updates and old cursors across later writes/table drop. There is no FIFO, timeout,
+concurrent-reader or automatic-retry promise; see the
+[retry policy](transactions_recovery.md#verified-schedules-and-retry-policy-32).
 
 `create` uses create_new and never overwrites a file. `open` requires an existing,
 valid database and validates catalog and referenced row chains. Both acquire an
@@ -108,6 +125,14 @@ rollback and a real bounded cache with recovery confined to the stated crash mod
 
 ## Validation and release
 
+The #31 lifecycle suite in `file-storage/tests/transaction_lifecycle.rs` runs on
+both providers and checks guard cleanup, cancelled queued acquisition, unpolled
+completion and cancelled scan/sort production. It verifies blocked waiters wake
+and can proceed and that file handles release their lock after cleanup. File
+unit tests additionally cover fatal busy operations and raw cursors, preservation
+of the `Conflict` category through validation, generation-specific abort flags,
+I/O poisoning and public commit failure with safe reopen.
+
 Test cache bounds, LRU hits/eviction, pinned exhaustion, dirty writeback and
 multi-page records. Exercise SQL through Client/LocalEngine on memory and file
 providers with the same contract suite. Verify rollback/drop, constraint failure,
@@ -140,3 +165,35 @@ full row scan. Index entries, matching row-ID lists, mutation/rebuild workspace
 and catalog metadata scale with database/query size; only page-cache frames and
 local result/sort batches have hard bounds. Incremental index maintenance,
 on-disk B-tree pages and compaction/reclamation remain future work.
+
+### Combined row, key and index recovery (#33)
+
+The test-only [recovery suite](../../file-storage/src/recovery_tests.rs) runs 13
+interruption/cleanup cases with both one- and two-frame caches (26 child-process
+runs). Each candidate transaction renames the main table/column, updates/deletes/
+inserts rows, replaces a composite index and unique constraint, and replaces an
+auxiliary table with its own key/index. A retained exact index makes the catalog
+span pages; large row payloads exercise fragmented row chains and eviction.
+
+Cases cover a partial row write, exit with fully staged private work, a partial
+private catalog write, pre-publication exit, a torn root, complete root write
+before sync, root sync before in-memory publication, confirmed commit, rollback,
+drop and commit errors before/after publication. Unpublished/rolled-back work
+must recover the complete old catalog; synced work must recover the complete
+new one. A complete unsynced root or lost confirmation permits either complete
+version, rather than any mixture of names, keys, index definitions and rows.
+
+Reopening must not rewrite the file, and index rebuilding must perform no database
+writes. Tests check stable IDs and exact catalog membership, compare exact and
+prefix/range lookup results with filtered physical scans, and compare indexed
+SQL predicates with forced scans. Recovered keys and independent unique indexes
+reject duplicates while allowing multiple NULLs. Failed mutation/index-build
+candidates preserve rows, entries and allocation counters. Removing an ordinary
+index cannot disable a separate table key.
+
+Finally, each recovered manager updates/deletes/inserts again and creates another
+index, commits and is dropped. A second cold open verifies the newly persisted
+row/index state and further lookups, including absent old keys. This exercises
+continued root publication after torn writes and orphan tails. The suite reuses
+test-only fault hooks; it does not introduce a production recovery mode or claim
+physical power-loss/device-failure coverage.

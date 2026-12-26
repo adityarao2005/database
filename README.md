@@ -2,6 +2,8 @@
 
 Motivation behind this is to apply concepts learned in SFWRENG 3DB3 Databases course into building a real database. I've chosen Rust as its super fast and memory safe and Databases need to be fast and memory safe.
 
+NOT MEANT FOR PRODUCTION USE
+
 ## Current features
 
 The local engine supports single-table SELECT/INSERT/UPDATE/DELETE, transactional

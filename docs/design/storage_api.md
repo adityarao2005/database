@@ -1,7 +1,7 @@
 # Current storage API
 
 `local-engine/src/storage.rs` defines capability traits sharing one storage
-transaction, organized into inline modules:
+transaction, organized into capability modules:
 
 - `catalog::CatalogRead`: resolve names and inspect metadata and dependencies.
 - `schema::SchemaWrite`: create, alter, and drop schema objects.
@@ -34,7 +34,8 @@ all preceding steps; statement-level recovery is not defined yet.
 `ConstraintDefinition` adds its storage-assigned constraint ID. Composite foreign
 keys pair ordered local and target columns by position. Constraint creation must
 validate existing data and install enforcement for subsequent writes; the trait
-only specifies this contract, and no provider implementation exists yet.
+specifies this contract. Both bundled providers enforce primary and unique keys;
+foreign keys remain explicitly unsupported.
 
 `CreateIndex` identifies its existing table and ordered column IDs, without an
 assigned index ID. `IndexAccess::Exact` requests full-key equality searches;
@@ -112,11 +113,17 @@ catch-all `Backend` variant. `Unusable` means the transaction cannot continue,
 not that cleanup is complete or the connection is permanently lost. Rollback
 success permits connection reuse; rollback failure invalidates it.
 
-Execution must translate the public error while retaining this internal effect;
-`ExecutionError` alone is not the state protocol. Execution and transitions into
-`Aborted(T)` are still unimplemented. Rollback accepts active and aborted
-transactions, preserves idle/unusable states on invalid calls, and restores idle
-only after cleanup succeeds. These local state transitions are covered by tests.
+Execution translates the public error and keeps a separate session state;
+`ExecutionError` alone is not the state protocol. The local engine implements
+`Aborted(T)` and aborts an explicit transaction on every statement error or
+cancellation, including recoverable storage-operation errors. Rollback accepts
+active and aborted transactions, preserves idle/unusable states on invalid calls,
+and restores idle only after cleanup succeeds. Committing an aborted transaction
+rolls it back and returns an error. See the [#29 design](transactions_recovery.md)
+for current API signatures, evidence and remaining verification. File transactions
+latch fatal operation and raw-cursor errors; a subsequent consuming commit rejects
+and discards their pending work. Busy-pool aborts allow a fresh transaction after
+cleanup, whereas I/O-poisoned managers require reopening.
 
 ### Statements composed of several operations
 
@@ -139,8 +146,10 @@ future stops polling it; it does not establish whether commit persisted.
 
 A file provider must preserve a recoverable state before writes begin. Append-only
 or copy-on-write storage can abandon unpublished data; overwrite-based storage
-needs prior undo information and a recovery strategy. These are alternatives,
-not a selected file format. Logical rollback must not depend on immediately
+needs prior undo information and a recovery strategy. The bundled file provider
+selects append-only copy-on-write storage with alternating commit roots; see the
+[file format](file_storage.md) and [transaction design](transactions_recovery.md).
+Logical rollback must not depend on immediately
 deleting temporary files: disk exhaustion, metadata errors, or a read-only
 filesystem can prevent physical cleanup. Reclamation may be deferred. If safe
 continuation or rollback cannot be established, the provider must report failure
@@ -173,6 +182,10 @@ The file backend persists definitions in a backward-readable catalog extension
 and rebuilds entries when opening. Index memory and rebuild workspace scale with
 indexed data; these are not on-disk B-tree pages. Mutation currently rebuilds
 indexes on the affected table, so incremental maintenance remains future work.
+The [combined recovery suite](../../file-storage/src/recovery_tests.rs) additionally
+checks that rows, key definitions and index definitions recover as one committed
+catalog, with rebuilt lookups matching physical/SQL scans and further writes
+surviving a second cold open.
 
 ## Defaults, checks, and views
 
@@ -208,10 +221,17 @@ backends implement these contracts; local-engine supplies SQL preparation and ex
 Existing tests cover transaction completion, cancellation, error propagation,
 invalid state calls, aborted rollback success/failure, every storage error's
 classification/diagnostics, and lookup shape/capability validation using mocks.
-Provider suites additionally verify clean persistence, interrupted-commit recovery,
-operation rollback, SQL statement atomicity and resource cleanup. They exercise partial-write
-failures, disk exhaustion where applicable, continued use after recoverable
-errors, aborted cleanup, and constraint preservation with concurrent writes.
+Provider suites additionally exercise clean persistence, interrupted-commit
+recovery, operation rollback, SQL statement atomicity and resource cleanup.
+Injected write/publication failures cover some I/O failure paths; exhaustive disk
+exhaustion remains follow-up work. The shared
+[isolation suite](../../file-storage/tests/isolation.rs) verifies multi-session
+read/write ordering, absent-key uniqueness, atomic catalog/index publication,
+snapshot stability, waiter cancellation and database boundaries on both providers.
+The selected model holds exclusive transaction-wide database exclusion; waiting
+is not an optimistic conflict and does not trigger an automatic retry.
+The [#29 evidence table](transactions_recovery.md#evidence-and-required-follow-up)
+separates existing tests from remaining #30–#33 verification.
 
 The storage-contract issue can be reviewed independently of provider
 implementation. Local-engine integration and transaction/recovery issues retain

@@ -367,3 +367,321 @@ fn test_invalid_persisted_index_definition_is_rejected() {
         tx.rollback().unwrap();
     });
 }
+
+#[test]
+fn test_busy_write_aborts_transaction_and_discards_all_pending_work() {
+    block_on(async {
+        for finish in ["commit", "rollback", "drop"] {
+            let dir = Temp::new();
+            let manager = FileStorageManager::create_with_options(
+                dir.file(),
+                FileStorageOptions { buffer_pages: 1 },
+            )
+            .unwrap();
+            let mut tx = manager.begin_transaction().await.unwrap();
+            let id = tx.create_table(definition()).await.unwrap();
+            tx.commit().await.unwrap();
+
+            let mut tx = manager.begin_transaction().await.unwrap();
+            tx.insert(id, &[&[Value::Int(1)]]).await.unwrap();
+            let mut cursor = tx.scan(id).await.unwrap();
+            let blob = tx.catalog.tables[&id].rows[&1];
+            let pin = manager.pool.lock().unwrap().pin(blob.head).unwrap();
+            assert!(matches!(
+                tx.insert(id, &[&[Value::Int(2)]]).await,
+                Err(StorageError::Conflict(_))
+            ));
+            drop(pin);
+            assert!(!manager.pool.lock().unwrap().poisoned);
+            assert!(matches!(
+                tx.get_table(id).await,
+                Err(StorageError::Unusable(_))
+            ));
+            assert!(matches!(
+                tx.insert(id, &[]).await,
+                Err(StorageError::Unusable(_))
+            ));
+            assert!(matches!(tx.scan(id).await, Err(StorageError::Unusable(_))));
+            assert!(matches!(
+                cursor.next().await,
+                Some(Err(StorageError::Unusable(_)))
+            ));
+            assert!(cursor.next().await.is_none());
+            drop(cursor);
+            match finish {
+                "commit" => assert!(matches!(
+                    tx.commit().await,
+                    Err(TransactionError::InvalidState(_))
+                )),
+                "rollback" => tx.rollback().unwrap(),
+                _ => drop(tx),
+            }
+            // A transaction-local busy error must not poison the whole manager.
+            let mut tx = manager.begin_transaction().await.unwrap();
+            assert!(tx.scan(id).await.unwrap().next().await.is_none());
+            tx.insert(id, &[&[Value::Int(3)]]).await.unwrap();
+            tx.commit().await.unwrap();
+            drop(manager);
+            let manager = FileStorageManager::open(dir.file()).unwrap();
+            let tx = manager.begin_transaction().await.unwrap();
+            let rows = tx.scan(id).await.unwrap().collect::<Vec<_>>().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].as_ref().unwrap().values, vec![Value::Int(3)]);
+        }
+    });
+}
+
+#[test]
+fn test_busy_scan_and_index_cursor_abort_the_originating_transaction() {
+    use local_engine::storage::{
+        rows::IndexSearch,
+        schema::{CreateIndex, IndexAccess},
+    };
+    block_on(async {
+        for indexed in [false, true] {
+            let dir = Temp::new();
+            let manager = FileStorageManager::create_with_options(
+                dir.file(),
+                FileStorageOptions { buffer_pages: 1 },
+            )
+            .unwrap();
+            let mut tx = manager.begin_transaction().await.unwrap();
+            let id = tx.create_table(definition()).await.unwrap();
+            tx.insert(id, &[&[Value::Int(1)], &[Value::Int(2)]])
+                .await
+                .unwrap();
+            let ix = tx
+                .create_index(CreateIndex {
+                    table_id: id,
+                    name: "ix".into(),
+                    columns: vec![1],
+                    is_unique: true,
+                    access: IndexAccess::Ordered,
+                })
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let mut tx = manager.begin_transaction().await.unwrap();
+            tx.insert(id, &[&[Value::Int(3)]]).await.unwrap();
+            let mut rows = if indexed {
+                tx.lookup(
+                    ix,
+                    IndexSearch::Exact {
+                        key: vec![Value::Int(1)],
+                    },
+                )
+                .await
+                .unwrap()
+            } else {
+                tx.scan(id).await.unwrap()
+            };
+            let blob = tx.catalog.tables[&id].rows[&2];
+            let pin = manager.pool.lock().unwrap().pin(blob.head).unwrap();
+            assert!(matches!(
+                rows.next().await,
+                Some(Err(StorageError::Conflict(_)))
+            ));
+            drop(pin);
+            assert!(rows.next().await.is_none());
+            assert!(matches!(
+                tx.resolve_relation("t").await,
+                Err(StorageError::Unusable(_))
+            ));
+            assert!(matches!(
+                tx.commit().await,
+                Err(TransactionError::InvalidState(_))
+            ));
+            drop(rows);
+            let tx = manager.begin_transaction().await.unwrap();
+            let rows = tx.scan(id).await.unwrap().collect::<Vec<_>>().await;
+            assert_eq!(rows.len(), 2);
+            tx.rollback().unwrap();
+        }
+    });
+}
+
+#[test]
+fn test_constraint_validation_preserves_fatal_conflict_category() {
+    block_on(async {
+        let dir = Temp::new();
+        let manager = FileStorageManager::create_with_options(
+            dir.file(),
+            FileStorageOptions { buffer_pages: 1 },
+        )
+        .unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        let id = tx.create_table(definition()).await.unwrap();
+        tx.insert(id, &[&[Value::Int(1)], &[Value::Int(2)]])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        let blob = tx.catalog.tables[&id].rows[&2];
+        let pin = manager.pool.lock().unwrap().pin(blob.head).unwrap();
+        assert!(matches!(
+            tx.create_constraint(
+                id,
+                CreateConstraint {
+                    name: "pk".into(),
+                    kind: ConstraintKind::PrimaryKey { columns: vec![1] }
+                }
+            )
+            .await,
+            Err(StorageError::Conflict(_))
+        ));
+        drop(pin);
+        tx.rollback().unwrap();
+        let tx = manager.begin_transaction().await.unwrap();
+        assert!(
+            tx.get_table(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .constraints
+                .is_empty()
+        );
+        tx.rollback().unwrap();
+    });
+}
+
+#[test]
+fn test_write_io_failure_aborts_transaction_and_poisons_manager() {
+    block_on(async {
+        let dir = Temp::new();
+        let manager = FileStorageManager::create_with_options(
+            dir.file(),
+            FileStorageOptions { buffer_pages: 1 },
+        )
+        .unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        let id = tx.create_table(definition()).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        manager.pool.lock().unwrap().fault = 1;
+        assert!(matches!(
+            tx.insert(id, &[&[Value::Int(1)], &[Value::Int(2)]]).await,
+            Err(StorageError::Unusable(_))
+        ));
+        assert!(matches!(
+            tx.get_table(id).await,
+            Err(StorageError::Unusable(_))
+        ));
+        tx.rollback().unwrap();
+        assert!(manager.begin_transaction().await.is_err());
+        drop(manager);
+        let manager = FileStorageManager::open(dir.file()).unwrap();
+        let tx = manager.begin_transaction().await.unwrap();
+        assert!(tx.scan(id).await.unwrap().next().await.is_none());
+        tx.rollback().unwrap();
+    });
+}
+
+#[test]
+fn test_old_cursor_failure_does_not_abort_a_later_transaction() {
+    block_on(async {
+        let dir = Temp::new();
+        let manager = FileStorageManager::create_with_options(
+            dir.file(),
+            FileStorageOptions { buffer_pages: 1 },
+        )
+        .unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        let id = tx.create_table(definition()).await.unwrap();
+        tx.insert(id, &[&[Value::Int(1)], &[Value::Int(2)]])
+            .await
+            .unwrap();
+        let mut old = tx.scan(id).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = manager.begin_transaction().await.unwrap();
+        tx.insert(id, &[&[Value::Int(3)]]).await.unwrap();
+        let blob = tx.catalog.tables[&id].rows[&2];
+        let pin = manager.pool.lock().unwrap().pin(blob.head).unwrap();
+        assert!(matches!(
+            old.next().await,
+            Some(Err(StorageError::Conflict(_)))
+        ));
+        drop(pin);
+        assert!(old.next().await.is_none());
+        assert!(tx.get_table(id).await.unwrap().is_some());
+        tx.insert(id, &[&[Value::Int(4)]]).await.unwrap();
+        tx.commit().await.unwrap();
+        let tx = manager.begin_transaction().await.unwrap();
+        assert_eq!(
+            tx.scan(id).await.unwrap().collect::<Vec<_>>().await.len(),
+            4
+        );
+        tx.rollback().unwrap();
+    });
+}
+
+#[test]
+fn test_public_file_commit_failure_releases_exclusion_and_invalidates_session() {
+    use engine::{
+        Client,
+        connection::Executable,
+        helpers::{ResultSet, errors::ExecutionError},
+    };
+    use futures::FutureExt;
+    use local_engine::LocalEngine;
+    block_on(async {
+        for fault in [1, 2, 3] {
+            let dir = Temp::new();
+            let manager = FileStorageManager::create(dir.file()).unwrap();
+            let client = Client::new(LocalEngine::new(manager.clone()));
+            let mut connection = client.connect().await.unwrap();
+            connection
+                .execute("CREATE TABLE t (id INT PRIMARY KEY)", &[])
+                .await
+                .unwrap();
+            let mut tx = connection.begin_transaction().await.unwrap();
+            tx.execute("INSERT INTO t VALUES (1)", &[]).await.unwrap();
+            manager.pool.lock().unwrap().fault = fault;
+            assert!(matches!(
+                tx.commit().await,
+                Err(TransactionError::Backend(_))
+            ));
+            assert!(matches!(
+                connection.execute("SELECT 1", &[]).await,
+                Err(ExecutionError::ConnectionLost(_))
+            ));
+            assert!(matches!(
+                connection.begin_transaction().await,
+                Err(TransactionError::InvalidState(_))
+            ));
+            // It must return a poison error now, rather than wait on a leaked guard.
+            assert!(matches!(
+                manager.begin_transaction().now_or_never(),
+                Some(Err(TransactionError::ConnectionLost(_)))
+            ));
+            drop(connection);
+            drop(client);
+            drop(manager);
+            let client = Client::new(LocalEngine::new(
+                FileStorageManager::open(dir.file()).unwrap(),
+            ));
+            let mut connection = client.connect().await.unwrap();
+            let ResultSet::Rows(rows) = connection.execute("SELECT id FROM t", &[]).await.unwrap()
+            else {
+                panic!()
+            };
+            let rows = rows
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                if fault == 3 {
+                    vec![vec![Value::Int(1)]]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    });
+}
+
+#[path = "recovery_tests.rs"]
+mod recovery;

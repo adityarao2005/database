@@ -1,3 +1,437 @@
-# Remote SQL DB and Standalone SQL DB
+# gRPC exporter, standalone server and remote engine
 
-TODO
+Review draft for [#35](https://github.com/adityarao2005/database/issues/35), under
+[#34](https://github.com/adityarao2005/database/issues/34). The chosen first
+transport is actual gRPC with Protobuf messages over HTTP/2. The standalone
+application configures the embedded `LocalEngine` and attaches a server exporter;
+the client uses `Client<RemoteEngine<C>>`, with a replaceable connector `C`.
+SQL preparation/execution/storage remain in the embedded implementation.
+
+This is a design and [candidate schema](proto/database_v1.proto), not implemented
+remote support. `remote-engine` is still a scaffold; there is no server binary.
+Review the wire contract and proposed rollback amendment before implementation.
+The [local transaction](transactions_recovery.md) and
+[result delivery](result_delivery.md) contracts remain the behavior to preserve.
+
+## Architecture and crate boundaries
+
+```mermaid
+flowchart LR
+    subgraph Application["Application"]
+        Client["Client with RemoteEngine"] --> Remote["Remote connection handle"]
+        Remote --> Connector["Protocol connector"]
+    end
+    Connector <--> Wire["gRPC and Protobuf over HTTP/2"]
+    subgraph Standalone["Standalone server"]
+        Wire <--> Exporter["GrpcExporter"]
+        Exporter --> Worker["Worker for each logical session"]
+        Worker --> Local["Embedded LocalEngine"]
+        Local --> Storage["Shared memory or file storage manager"]
+        Worker --> Results["Owned result registry"]
+        Exporter <--> Results
+    end
+```
+
+The exporter adapts sessions, parameters, results and errors; it does not parse
+SQL or access storage pages. One configured engine/storage manager is shared by
+all sessions. Opening a connection creates a logical session, not another file
+manager. Connections can share an HTTP/2 channel without sharing transaction state.
+Database paths are server configuration, never client-supplied filesystem paths.
+
+| Crate/package | Responsibility and permitted dependencies |
+| --- | --- |
+| `engine` | Existing application-facing traits, values, results and guards; no gRPC dependency. |
+| `local-engine` and providers | Existing embedded behavior and serial isolation. Server execution budgets are explicit local options, not protocol parsing in storage. |
+| `remote-engine` | Generic `RemoteEngine<C>`, connection wrapper and connector/session traits using engine-owned types. No Tonic, Protobuf or SQL AST dependency. |
+| New `protocol` / `database-protocol` | Versioned schema, generated message types, validation and golden codecs using Prost. Runtime/transport/engine independent. |
+| New `grpc` / `database-grpc` | Generated Tonic RPC stubs, wire/value adapters, `GrpcConnector` and reusable `GrpcExporter<E>` modules. Depends on the generic remote traits and protocol library. |
+| New `server` / `database-server` | Binary: configure one LocalEngine with memory/file storage, runtime, exporter, listen address, credentials and shutdown. |
+
+The crate split lets another connector implement another protocol without importing
+Protobuf into `RemoteEngine`. #37 must prove this with a test connector using a
+different encoding (JSON lines over an in-memory pipe), not just another gRPC
+endpoint. SQL and separately typed parameters cross the network; parser ASTs,
+Rust enum layouts, storage IDs and physical plans do not.
+
+Use Tokio for the gRPC client/server runtime, Tonic for HTTP/2 RPC service/client
+integration, and Prost for messages. Pin mutually compatible versions during #36.
+Tonic documents its Tokio-based transport and separately configurable message
+limits; configure both send and receive limits explicitly rather than relying
+on defaults. See [Tonic](https://docs.rs/tonic/latest/tonic/).
+
+## Connector and confirmed rollback
+
+The intended generic surface is approximately:
+
+```rust,ignore
+#[async_trait]
+trait Connector: Send + Sync {
+    type Session: RemoteSession;
+    async fn open(&self) -> Result<Self::Session, ConnectionError>;
+}
+#[async_trait]
+trait RemoteSession: Send {
+    async fn execute(&mut self, sql: &str, values: &[Value])
+        -> Result<ResultSet, ExecutionError>;
+    async fn begin(&mut self) -> Result<(), TransactionError>;
+    async fn commit(&mut self) -> Result<(), TransactionError>;
+    async fn rollback(&mut self) -> Result<(), TransactionError>;
+    fn request_rollback(&mut self);
+    fn request_close(&mut self);
+}
+```
+
+`RemoteEngine<C>` implements `Engine`; its handle owns `C::Session` and the public
+connection still borrows the engine through the existing lifetime witness.
+A result source owns the connector/channel resources it needs without borrowing
+that connection. SQL is not interpolated or parsed on the remote client.
+
+The current `ConnectionHandle::rollback_transaction` is synchronous. It cannot
+report a confirmed network rollback without blocking a runtime thread or falsely
+calling enqueue success a completed rollback. Select this amendment for #37:
+
+```rust,ignore
+#[async_trait]
+trait ConnectionHandle: Executable {
+    async fn begin_transaction(&mut self) -> Result<(), TransactionError>;
+    async fn commit_transaction(&mut self) -> Result<(), TransactionError>;
+    async fn rollback_transaction(&mut self) -> Result<(), TransactionError>;
+    fn request_rollback(&mut self); // Synchronous transfer of cleanup responsibility.
+}
+```
+
+Public `Transaction::rollback(self).await` remains unchanged at application call
+sites, but now awaits the acknowledgement. It sets `finished` before awaiting;
+`Drop` calls `request_rollback` instead. Local rollback still completes in one
+poll. Remote rollback transfers work to its session actor before the first
+await; cancellation of its observer cannot cancel cleanup. Dropping an unpolled
+completion future still drops its unfinished guard and requests rollback.
+
+The drop hook never waits for network I/O. It records pending cleanup and signals
+the actor through a reserved cleanup/control slot. Later session work waits for
+successful acknowledgement; failure makes the connection unusable. If enqueue
+fails or the runtime stops, mark the connection unusable, request session closure
+best-effort and rely on server lease expiry for abandoned work. A failed enqueue
+must never leave an apparently idle reusable connection. Connection-handle drop
+similarly requests close. These requests are idempotent and cannot undo a commit
+that already crossed its ownership-transfer boundary.
+
+This is a source change for backend trait implementors, to be implemented with
+updated local/mock/compile-fail tests in #37. It is not the current signature and
+does not reintroduce the superseded `Completion` API. Generic `remote-engine`
+remains runtime independent; `GrpcConnector` requires an explicitly available
+Tokio runtime for its actors and reports invalid configuration if none is available.
+
+## Service and ownership
+
+The schema defines these unary RPCs; Protobuf/gRPC provide encoding and transport
+framing. Do not add a second custom TCP frame format. Service path
+`database.v1.Database` fixes the major version. Minor version/capabilities and
+actual limits are exchanged before any SQL is admitted.
+
+| RPC | Semantics |
+| --- | --- |
+| `OpenSession` | Validate version, required capabilities and authentication; start a worker and return an opaque session handle. |
+| `Apply` | Execute one ordered session command: SQL, begin, commit, confirmed rollback or confirmed close. Return command success, rows descriptor or typed failure. |
+| `FetchRows` | Pull a bounded page from an independent owned result handle. |
+| `ReleaseResult` | Idempotently close/delete a result; dropping a client row set signals this asynchronously. |
+| `Renew` | Renew live session/result leases; cannot resurrect expired handles. |
+| `CancelSession` | Signal closure/cancellation, optionally guarded by the in-flight sequence. Its acknowledgement is receipt of interest withdrawal, not rollback confirmation. |
+
+Session and result handles are 32 random opaque bytes generated by an established
+OS-backed random facility. Bind each to its authenticated principal and check that
+binding on every RPC. Handles are not storage object IDs. Restart forgets sessions,
+operation sequence state and results; they never silently reconnect to a different
+transaction. Existing database data remains governed by file recovery.
+
+Each session has one ordinary command in flight. Sequences start at one and are
+consumed on admission, including a command that ends in a SQL error. Duplicate,
+out-of-order or concurrent commands are protocol violations: never re-execute a
+previous sequence or infer success from it. Reject and close that logical session,
+preserving an already-started commit's outcome as potentially unknown. This is
+live-session duplicate suppression, not durable exactly-once execution.
+
+A successful reply must match the requested sequence/outcome and describe the
+resulting session phase. Explicit begin increments a session-local transaction
+generation; zero means outside an explicit transaction. Rows retain their origin
+generation even after commit/rollback. Unknown outcomes, invalid sequences or
+malformed replies invalidate the client session; the connector never guesses a
+new sequence or silently replays SQL to recover it.
+
+## Results, paging and backpressure
+
+Select unary execute plus pull pages for v1. `Apply(Execute)` completes embedded
+execution first and returns either a command result or `RowsOpened` with ordered
+column metadata. An autocommit transaction has finished before this reply. The
+server transfers its owned `RowSet` to the result registry, so unread rows cannot
+block the session's next operation or commit. Result handles are independently
+leased and remain readable after session close while their own lease survives.
+
+The Rust client returns the same `RowSet` shape with a source that fetches pages
+on demand. Keep at most one fetch in flight and one decoded page. A cancelled
+`poll_next` retains that future/source rather than starting a second fetch;
+close/drop releases the source and requests `ReleaseResult`. Fetch failure or
+expiry yields one terminal `RowStreamError`, never a fabricated successful EOF.
+Metadata remains available for empty results and before any row is polled.
+
+Page sequence starts at zero. The result worker generates one page and caches its
+encoded response before completing the RPC. Repeating the current sequence
+replays that exact cached page; requesting the next sequence acknowledges the
+previous page and advances once. Reject gaps and older acknowledged sequences.
+Keep the terminal EOF page/failure cached until release or expiry. EOF is explicit,
+can accompany rows and must never be inferred from a lost RPC. A nonterminal
+empty page is invalid. Concurrent fetches are serialized per result; changing
+page size on retries is impossible because page sizing is server-controlled.
+
+A result worker owns page generation even if the waiting RPC disappears. It must
+finish and cache that bounded page or retain a terminal failure; it cannot advance
+the cursor and discard unacknowledged rows. Thus a lost fetch response can safely
+be requested again at the same sequence. This exception applies only to pages,
+renewal and release, not SQL or transaction commands.
+
+Long-lived server streaming was considered, but its cancel/reconnect and replay
+semantics would need the same cursor accounting. One bidirectional stream per
+session also couples connection lifetime to unread results. Pull pages directly
+fit current owned spools and allow explicit application backpressure. gRPC also
+supports streaming RPCs and transport flow control, but those do not themselves
+bound application queues or database snapshots. See
+[gRPC concepts](https://grpc.io/docs/what-is-grpc/core-concepts/) and
+[flow control](https://grpc.io/docs/guides/flow-control/).
+
+## Transactions, cancellation and uncertain outcomes
+
+The server worker uses the existing connection and transaction guard. Any SQL
+statement failure aborts an explicit transaction; autocommit failures roll back.
+The exporter must retain that policy for local validation/budget failures as
+well. Malformed authenticated protocol commands close the session rather than
+leave a live transaction eligible for an unsafe later commit.
+
+Each client session actor owns ordinary RPC ordering and cleanup independently
+of a dropped caller future. Before executing/committing it observes the
+origin-generation delivery-failure flag. A failure observed while the transaction
+is active prevents another statement and makes commit perform confirmed rollback
+then return `InvalidState`. Once commit ownership transfers, a later row-delivery
+signal cannot veto it. Server-side spool errors also trigger the embedded result's
+existing generation-specific handler. The result adapter must also signal the
+origin generation for encoding/limit failures that occur after the embedded row
+source yielded a valid row. That control flag is observed before the server's
+next execute/commit transfer, even if a raw wire client ignores its fetch error.
+Old results cannot abort a later transaction.
+
+| Event | Required behavior |
+| --- | --- |
+| Cancellation before a future is polled | No RPC starts; owning unfinished guards follow normal drop rollback. |
+| Begin waits for the serial database lock and its RPC is cancelled | Supervisor signals cancellation, worker drops the pending local begin future, closes the unusable connection and releases any acquisition. |
+| Execute is cancelled during production | Drop execution at a cooperative boundary; discard/abort its transaction using the embedded policy, then close the remote session. |
+| Autocommit finished but its reply is lost | The write may already be committed; report connection loss, never automatically retry it. |
+| Commit accepted but not yet transferred to the embedded guard | Cancellation may still discard the active transaction; lost acknowledgement remains uncertain to the client. |
+| Commit ownership has transferred | Finish the owned commit even if the caller, lease or RPC disappears. Mark close-pending, admit no later work and close after completion. |
+| Explicit rollback observer is cancelled | Actor-owned rollback continues; next work is held behind cleanup acknowledgement or rejected as unusable. |
+| Connection disappears with an active transaction | Drop/close signal or server expiry rolls it back; neither is a commit request. |
+| Result fetch fails after autocommit | Terminate delivery; committed work cannot be undone. |
+
+A gRPC deadline/cancellation is not evidence of rollback. Cancellation requires
+application cooperation and cannot interrupt the current synchronous local commit
+poll. Explicitly propagate cancellation to begin/execution; never select it to
+drop an owned commit after transfer. See
+[gRPC cancellation](https://grpc.io/docs/guides/cancellation/) and
+[deadlines](https://grpc.io/docs/guides/deadlines/).
+
+Disable configured command retries/hedging in client, proxy and service config;
+sequence admission still protects against duplicate delivery. No reconnect-and-
+replay, durable request deduplication, transaction resumption or exactly-once claim
+is part of v1. `CompletionLost` represents missing commit confirmation; execution
+transport loss maps conservatively to `ExecutionError::ConnectionLost`, which
+cannot establish whether a mutation happened. A new session may inspect database
+state to reconcile an uncertain write. Transport error codes alone cannot turn
+that into a known rollback. See [gRPC retry behavior](https://grpc.io/docs/guides/retry/).
+
+## Worker/runtime integration
+
+The local providers currently perform blocking file I/O, sorting and synchronous
+commit work. Do not run that work on Tokio's network executor threads. Use a
+bounded set of dedicated session workers (one per admitted session), plus a
+separate bounded pool for short result-page jobs. A session waiting for the
+single database mutex must not occupy the only worker capable of processing the
+owning session's commit. Result delivery must not monopolize its session worker.
+
+Capture `Arc<E>` in each worker closure, create the connection inside that closure
+and run idle/active transaction loops there. An active inner loop owns the public
+transaction guard until commit/rollback/drop. This keeps engine/connection borrows
+on the worker stack; do not construct a self-referential struct holding both an
+engine and its borrowed connection. Returned row sets are owned, `Send` sources
+and can move to a result worker. No unsafe lifetime extension or AST serialization
+is needed.
+
+A supervisor on the network runtime owns leases and cancellation signals outside
+the ordinary command queue. It can wake/cancel pending acquisition even when its
+worker is busy. Workers enter the supplied runtime as needed to drive async local
+operations, while their blocking computation stays on dedicated threads. A commit
+in its current poll cannot be preempted; disconnect/expiry becomes close-pending.
+Shutdown stops admission, cancels waiting begins/production, rolls back remaining
+active guards, finishes owned commits, releases results and joins workers before
+dropping the engine. A cooperative grace period is not a hard deadline capable of
+safely killing an arbitrary blocking commit; process termination can still leave
+an unknown outcome under the documented file recovery model.
+
+## Values, compatibility and diagnostics
+
+Use the [schema](proto/database_v1.proto) as the candidate field/tag contract.
+All request/reply oneofs must be set. Explicit SQL NULL differs from missing
+value; absent affected-row count differs from zero. Preserve signed 64-bit ints,
+finite doubles including signed zero, UTF-8 strings and Boolean values. Columns
+are ordered and may have duplicate names; every row's width must match metadata.
+CHAR/VARCHAR lengths are positive character counts, never narrowed/wrapped to a
+platform `usize` when out of range. Other type lengths must be zero.
+
+DATE is proleptic Gregorian with year -262143..262142 and valid month/day,
+including year zero. TIME carries raw seconds from midnight (0..86399) and
+nanoseconds (0..1999999999), with the upper half representing a leap second.
+Do not convert through a timestamp, timezone or a lossy formatted string. The
+adapter must preserve Chrono's raw time representation, including unusual leap
+positions, and reject invalid components. #36/#40 must cover codec and full local/
+remote round trips; any embedded spool limitation discovered by these edge tests
+must be resolved before claiming parity. See
+[Chrono date](https://docs.rs/chrono/latest/chrono/struct.NaiveDate.html) and
+[time representation](https://docs.rs/chrono/latest/chrono/struct.NaiveTime.html).
+
+Unknown additive Protobuf fields follow standard decoding rules; do not claim
+byte-preserving proxy round trips. Unknown required features, enum values,
+critical actions/types or unset oneofs are rejected. Zero enum values are invalid
+sentinels. Follow standard Protobuf oneof decoding semantics; generated decoding
+is not a detector for every repeated/overwritten wire field. Never reuse removed
+field numbers/names; reserve them. Breaking changes get another major service
+package; v1 minor changes must remain additive and negotiate required features.
+A missing major service is incompatible configuration, not a reason to try another
+protocol silently. See the [Protobuf language guide](https://protobuf.dev/programming-guides/proto3/).
+
+Application failures carry stable codes and execution knowledge plus the completed
+session phase/generation. Map query/parameter/constraint failures to corresponding
+`ExecutionError` variants and transaction failures to `TransactionError` variants.
+Unknown backend codes remain errors and invalidate inconsistent session state;
+never parse diagnostic strings for control flow. `FINISHED` means the request
+ended, not that its transaction committed. Authentication, malformed transport,
+pre-admission exhaustion and RPC loss may use gRPC statuses; the connector treats
+an uncertain stateful exchange as unusable. SQL errors are typed replies rather
+than vendor message strings stuffed into transport status. Redact SQL, parameter
+values, tokens and paths from routine logs; correlate using safe request metadata.
+
+## Initial limits and deployment profile
+
+These are selected implementation defaults for review, advertised where relevant
+by `OpenSession`. A client can accept stricter server limits, never relax them.
+Measure complete encoded envelope sizes, including row/page overhead.
+
+| Limit | Initial default |
+| --- | --- |
+| gRPC encoded/decoded message; compression | 8 MiB in both directions; compression disabled in v1 |
+| Encoded request; SQL UTF-8; parameter count | 4 MiB; 1 MiB; 1024 |
+| Text value; columns; encoded row | 1 MiB text; 4096 columns; 3 MiB row |
+| Result metadata; encoded page; diagnostic | 3 MiB; 4 MiB; 16 KiB |
+| Page target | Up to 256 rows / 256 KiB; one larger row may exceed target, within hard caps |
+| Sessions; command queue; active ordinary RPC handlers | 32; one ordinary request per session plus reserved cleanup signal; 64 handlers |
+| Result handles | 8 per origin session, 32 per principal, 128 globally, including results whose origin session closed |
+| Result-page workers; global cached encoded page budget | 8; 64 MiB; reject before consuming a page if reservation fails |
+| Statement output spool; per-query temporary files; global temporary files | 64 MiB; 128 MiB including sort work; 1 GiB |
+| Operation deadline; session idle lease; renewal interval | 30 s; 60 s; 20 s |
+| Result idle lease; absolute result lifetime; absolute explicit transaction lifetime | 120 s; 10 min; 120 s |
+
+Reserve result admission before executing SQL; release it if the result is a
+command/error. Track temporary-file budgets inside local spool/sort production,
+not by checking file sizes after eager autocommit already returned. #38 must add
+explicit local execution-limit options and quota accounting to support that
+profile. Embedded defaults need not inherit network limits. Expiry/limits never
+produce a successful EOF or silently truncate a result. Metadata can be available
+while a later oversized row still fails delivery; that error does not undo an
+already completed autocommit.
+
+Renew idle leases while client handles/results remain alive, up to absolute
+limits; renewed expired IDs never resurrect. Enforce ownership and budget checks
+atomically before admission/page advancement. Request/page caps do not constitute
+a hard bound on all process memory: decoded representations, database catalogs,
+index entries and mutation batches have additional costs. Retain the existing
+storage/workspace limits and test allocation behavior with malformed messages.
+The first server exposes one configured database, without SQL roles or a query
+optimizer/cost-based resource isolation layer.
+
+Default bind is `127.0.0.1:50051`, with plaintext development mode on loopback.
+Non-loopback binding requires TLS and configured authentication. Use Tonic's
+Rustls integration and verified server names/trust roots; no custom TLS or crypto.
+Initial authentication is a configured bearer token loaded from a file and mapped
+to a principal, checked for every RPC. Never put credentials in command-line URLs
+or logs. A shared token grants the configured database's supported operations;
+per-table authorization, multi-tenant hosting, public anonymous service, gRPC-Web
+and hot credential rotation are deferred. TLS identity and SQL authorization are
+separate boundaries.
+
+The binary chooses memory or file storage and opens it once before accepting
+sessions. Startup reports configuration/bind/open errors before readiness. Graceful
+shutdown must respect worker/result lifetimes before releasing the file lock.
+Configuration covers address, storage/path, credentials/TLS, deadlines, leases,
+worker counts and budgets. `GrpcExporter<E>` is reusable independently of the
+binary so an embedding application can export its existing configured engine.
+The generic exporter enforces transport/session/result limits; the concrete local
+engine supplies spool budgets. File mode opens an existing database by default;
+creation is an explicit `create_new` action, never silent initialization of a bad
+or missing file. Memory mode is explicitly ephemeral.
+
+## Worked cases and implementation sequence
+
+1. **Parameter and rows:** connect, open session, execute `SELECT name FROM users
+   WHERE id = ?` with `[Value::Int(42)]`. Server prepares/binds/executes locally;
+   client receives columns plus a result handle, then pulls page zero onward.
+2. **Guard drop then reuse:** client drops an unfinished transaction; its actor
+   queues rollback and blocks the next execute until acknowledgement. If cleanup
+   cannot be confirmed, reuse fails and server expiry remains responsible for
+   abandoned state. No synchronous network wait runs in `Drop`.
+3. **Lost page:** server cached page zero but reply was lost. Fetch zero again
+   returns that cached page; fetch one acknowledges it. No rows are skipped or
+   counted twice by restarting iteration at the wrong position.
+4. **Lost commit:** server committed, reply disappeared. Return `CompletionLost`
+   or connection loss without replay. Closing the old session cannot undo it;
+   reconcile using a fresh session and application data.
+5. **Queued begin expires:** supervisor cancels the worker's pending local begin
+   future and closes that session, so it cannot later acquire and hold the database
+   after the caller gave up. A separate owning worker can still commit.
+6. **Unread rows after close:** connection/session cleanup releases its transaction,
+   while the result keeps its own connector reference and principal-bound lease.
+   It remains readable until release, expiry or server loss; never silently resumes
+   a lost result against a new query or server process.
+
+### Verification plan
+
+| Boundary | Required evidence before release |
+| --- | --- |
+| Codec/compatibility | Golden tags and semantic round trips; unset oneofs, unknown required features/enums, zero sentinels, bad UTF-8, row widths, integer limits, non-finite floats, signed zero, optional affected-row zero/absence, date boundaries and raw leap-time values; additive minor fields and incompatible major services. |
+| Connector replacement | Run generic client/guard/result tests through the gRPC connector and a different-encoding test connector; the generic remote crate compiles without Protobuf/Tonic. |
+| Session ownership | Multiple sessions share one engine without sharing transactions; cancelled/expired queued begin releases acquisition; slow pages cannot block their owning session's commit; dropped guards queue cleanup exactly once and reuse waits for acknowledgement. |
+| Commit/cancellation | Inject loss before admission, during begin/execute and before/after commit transfer; reject duplicate sequences without re-execution; lose a successful commit reply, reopen a file-backed server and observe one applied mutation with no retry. Test stale cancellation cannot close a later operation. |
+| Paging | Empty-result metadata, duplicate column names, bounded pages, explicit EOF, duplicate current fetch replay, next-page acknowledgement, invalid/gapped/old sequences, cancelled row polls, terminal failures, lease expiry and result survival after connection close. |
+| Error/transaction boundary | Source/encoding/row-limit failures flag the correct origin generation; raw clients cannot ignore that failure then commit; old results cannot abort a later transaction. Cover both sides of commit's observation cutoff. |
+| Resource/deployment | Input/page/cache/spool budget exhaustion, many queued begins and rejected opens, result expiry/release, shutdown with active transactions/results, and complete worker/file-lock cleanup. Verify limits during production rather than only after results materialize. |
+| Authentication/TLS | Wrong/missing credentials before SQL, principal B denied access to A's session/results including renew/release/cancel, expired handles, non-loopback plaintext startup rejection and normal TLS trust/name validation. |
+| SQL parity | Run the shared SQL contract through an exporter/server/client over memory and file storage, including typed parameters, errors, constraints, NULLs, transaction abort/drop and result snapshots; test scalar transport and full execution separately. |
+
+Use injected clocks, cancellation gates and response-drop hooks for determinism.
+Network tests bind an OS-assigned loopback port. Existing local tests remain
+regressions, not evidence that the unimplemented network path already works.
+
+| Issue | Concrete delivery under this design |
+| --- | --- |
+| #36 | Finalize/package the schema, runtime-free Prost codec and validation; generate message types reproducibly; add roundtrip, golden, malformed/limit, optional-count, date/time and compatibility tests. The custom database contract uses gRPC framing rather than inventing another TCP protocol. |
+| #37 | Replace the remote scaffold with generic connector/session adapters. Implement the async-confirmed rollback/drop-request amendment across engine/local/mock implementations and preserve lifecycle tests. Prove replacement with a different-encoding test connector. |
+| #38 | Build reusable exporter/session/result workers and the standalone Tokio binary. Add execution budgets, control cancellation, leases, authentication/TLS, configuration and graceful shutdown; prove owner progress under queued begins and slow result consumers. |
+| #39 | Implement the gRPC connector and paged row source, actor ordering, phase/generation checks and drop cleanup; no command replay after uncertainty. |
+| #40 | Ship embedded-exporter/server/client examples and run the shared SQL suite remotely over both providers, plus malformed/oversized frames, cancellation, retry suppression, paging replay, lease expiry, TLS/auth and shutdown tests. |
+
+Review and commit the design before implementing these tasks. Task scope is
+recorded locally here; no issue-state or external publication change is implied.
+Syntax-check the proposed schema from the repository root:
+
+```sh
+protoc --proto_path=docs/design/proto \
+  --descriptor_set_out=/tmp/database-v1-design.pb \
+  docs/design/proto/database_v1.proto
+```
+
+Semantic codec behavior is a #36 deliverable, not established by that syntax check.

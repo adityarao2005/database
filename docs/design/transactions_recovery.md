@@ -49,6 +49,12 @@ that protection.
 | `ConnectionHandle::rollback_transaction(&mut self)` | Synchronous, removes the active/aborted transaction and rolls it back. |
 | Public `Transaction::commit(self)` / `rollback(self)` | Both async, consume the guard; backend rollback has no suspension point. |
 
+The [#35 remote draft](remote_sql_db.md#connector-and-confirmed-rollback) proposes
+an async confirmed backend rollback plus a synchronous cleanup-request hook for
+Drop, to support network acknowledgement. That amendment is a #37 task, not the
+current signature in the table above; public `Transaction::rollback().await`
+remains the application entry point.
+
 The older design's separate `Completion` return type is absent from the current
 API. A backend may use a completion channel internally, as the API mock does.
 The wrapper does not enqueue work or guarantee that dropping an awaited future

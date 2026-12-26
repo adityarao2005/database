@@ -11,6 +11,11 @@ provides paged persistence with a bounded buffer pool. See the
 limits. Interrupted commits recover through alternating commit roots; remote execution remains deferred. The diagrams below describe the intended
 architecture; backend-specific classes may still be design targets.
 
+The [#35 remote design](./remote_sql_db.md) proposes a gRPC/Protobuf exporter around
+the embedded engine and a generic `RemoteEngine<Connector>`, with a
+[candidate schema](./proto/database_v1.proto). It remains a design draft; the
+codec, connector, exporter and server are the next implementation tasks.
+
 Current execution returns `ResultSet` values with owned row cursors and column
 metadata. Local results use bounded temporary-file spooling. Operation-specific
 errors live in `helpers::errors`. Borrowing row streams
@@ -277,7 +282,11 @@ Local storage means that the storage of the database data is bound to the curren
 
 ### Remote Storage
 
-Remote storage means there is an instance of the database running a specific protocol on the network. On the other end of the network would be local storage or a custom engine which stores this another way. This requires an instance of the "standalone" sql db to be running at an address. More info about this [here](./remote_sql_db.md).
+The proposed standalone server exports one configured embedded engine over a
+port. `RemoteEngine<Connector>` forwards the same client/session API through a
+protocol-specific receiver; the first connector/exporter uses gRPC and Protobuf.
+The [remote design](./remote_sql_db.md) specifies ownership, paging, cancellation,
+unknown outcomes and the planned confirmed-rollback/drop-cleanup amendment.
 
 ## API template tests
 

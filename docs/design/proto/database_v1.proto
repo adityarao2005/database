@@ -1,0 +1,211 @@
+// #35 review draft. This is a candidate contract, not a deployed wire API.
+// Semantics, validation and limits are specified in ../remote_sql_db.md.
+syntax = "proto3";
+package database.v1;
+
+service Database {
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionReply);
+  rpc Apply(SessionRequest) returns (SessionReply);
+  rpc FetchRows(FetchRowsRequest) returns (FetchRowsReply);
+  rpc ReleaseResult(ResultRequest) returns (Empty);
+  rpc Renew(RenewRequest) returns (RenewReply);
+  // A cancellation acknowledgement does not confirm a rollback/commit outcome.
+  rpc CancelSession(CancelSessionRequest) returns (Empty);
+}
+
+message Empty {}
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
+  FEATURE_TYPED_PARAMETERS = 1;
+  FEATURE_EXPLICIT_TRANSACTIONS = 2;
+  FEATURE_OWNED_PAGED_RESULTS = 3;
+}
+message OpenSessionRequest {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  repeated Feature required_features = 3;
+}
+message OpenSessionReply {
+  oneof outcome {
+    SessionOpened opened = 1;
+    Failure failure = 2;
+  }
+}
+message SessionOpened {
+  bytes session_id = 1; // Exactly 32 opaque bytes, bound to authenticated principal.
+  uint32 protocol_major = 2;
+  uint32 protocol_minor = 3;
+  repeated Feature features = 4;
+  Limits limits = 5;
+}
+message Limits {
+  uint64 max_message_bytes = 1;
+  uint64 max_request_bytes = 2;
+  uint64 max_sql_bytes = 3;
+  uint32 max_parameters = 4;
+  uint32 max_columns = 5;
+  uint64 max_text_bytes = 6;
+  uint64 max_encoded_row_bytes = 7;
+  uint64 max_encoded_page_bytes = 8;
+  uint32 max_page_rows = 9;
+  uint64 target_page_bytes = 10;
+  uint64 session_idle_ms = 11;
+  uint64 result_idle_ms = 12;
+  uint64 max_transaction_ms = 13;
+  uint64 max_result_ms = 14;
+}
+
+message SessionRequest {
+  bytes session_id = 1;
+  uint64 sequence = 2; // Starts at 1; an admitted command consumes one position.
+  oneof action {
+    Execute execute = 10;
+    Empty begin = 11;
+    Empty commit = 12;
+    Empty rollback = 13;
+    Empty close = 14;
+  }
+}
+message Execute {
+  string sql = 1;
+  repeated Value parameters = 2; // Bound separately, in caller-supplied order.
+}
+enum SessionPhase {
+  SESSION_PHASE_UNSPECIFIED = 0;
+  SESSION_PHASE_IDLE = 1;
+  SESSION_PHASE_ACTIVE = 2;
+  SESSION_PHASE_ABORTED = 3;
+  SESSION_PHASE_UNUSABLE = 4;
+  SESSION_PHASE_CLOSED = 5;
+}
+message SessionReply {
+  uint64 sequence = 1;
+  SessionPhase phase = 2;
+  uint64 transaction_generation = 3; // Zero outside an explicit transaction.
+  oneof outcome {
+    Empty begun = 10;
+    Empty committed = 11;
+    Empty rolled_back = 12;
+    Empty closed = 13;
+    Command command = 14;
+    RowsOpened rows = 15;
+    Failure failure = 16;
+  }
+}
+message Command {
+  oneof kind {
+    Empty ddl = 1;
+    Dml dml = 2;
+  }
+}
+message Dml {
+  optional uint64 affected_rows = 1; // Absence differs from zero affected rows.
+}
+message RowsOpened {
+  bytes result_id = 1;
+  repeated Column columns = 2; // Ordered; duplicate names and empty results survive.
+  uint64 origin_transaction_generation = 3;
+}
+message Column {
+  string name = 1;
+  SqlType type = 2;
+}
+enum SqlTypeKind {
+  SQL_TYPE_UNSPECIFIED = 0;
+  SQL_TYPE_NULL = 1;
+  SQL_TYPE_INT = 2;
+  SQL_TYPE_FLOAT = 3;
+  SQL_TYPE_BOOLEAN = 4;
+  SQL_TYPE_DATE = 5;
+  SQL_TYPE_TIME = 6;
+  SQL_TYPE_CHAR = 7;
+  SQL_TYPE_VARCHAR = 8;
+}
+message SqlType {
+  SqlTypeKind kind = 1;
+  uint64 length = 2; // Positive for CHAR/VARCHAR; zero for every other kind.
+}
+message Value {
+  oneof kind {
+    Empty null = 1; // Unset kind is invalid, not SQL NULL.
+    sint64 integer = 2;
+    double floating = 3; // Finite only; preserve signed zero.
+    string text = 4;
+    bool boolean = 5;
+    Date date = 6;
+    Time time = 7;
+  }
+}
+message Date {
+  sint32 year = 1; // Proleptic Gregorian, -262143..262142, including year zero.
+  uint32 month = 2;
+  uint32 day = 3;
+}
+message Time {
+  uint32 seconds_from_midnight = 1; // 0..86399, without date/zone conversion.
+  uint32 nanoseconds = 2; // 0..1999999999; >=1e9 represents a leap second.
+}
+message Row {
+  repeated Value values = 1; // Width must equal RowsOpened.columns.len().
+}
+message FetchRowsRequest {
+  bytes result_id = 1;
+  uint64 sequence = 2; // Starts at 0; retry of current sequence replays cached page.
+}
+message FetchRowsReply {
+  uint64 sequence = 1;
+  oneof outcome {
+    RowPage page = 2;
+    Failure failure = 3;
+  }
+}
+message RowPage {
+  repeated Row rows = 1;
+  bool eof = 2; // Required semantic terminal marker; never infer EOF from disconnect.
+}
+message ResultRequest {
+  bytes result_id = 1;
+}
+message RenewRequest {
+  optional bytes session_id = 1;
+  repeated bytes result_ids = 2; // Bounded; each result remains principal-bound.
+}
+message RenewReply {
+  bool session_alive = 1;
+  repeated bytes live_result_ids = 2;
+}
+message CancelSessionRequest {
+  bytes session_id = 1;
+  // Absence closes unconditionally. Presence ignores stale cancellation for an
+  // operation that already finished; it can never cancel a later sequence.
+  optional uint64 only_if_inflight_sequence = 2;
+}
+
+enum FailureCode {
+  FAILURE_UNSPECIFIED = 0;
+  FAILURE_INVALID_QUERY = 1;
+  FAILURE_UNSUPPORTED_FEATURE = 2;
+  FAILURE_INVALID_PARAMETERS = 3;
+  FAILURE_CONSTRAINT_VIOLATION = 4;
+  FAILURE_INVALID_TRANSACTION_STATE = 5;
+  FAILURE_CONFLICT = 6;
+  FAILURE_BACKEND = 7;
+  FAILURE_UNUSABLE_SESSION = 8;
+  FAILURE_RESULT_EXPIRED = 9;
+  FAILURE_RESULT_SEQUENCE = 10;
+  FAILURE_UNSUPPORTED_VERSION = 11;
+  FAILURE_PROTOCOL = 12;
+  FAILURE_RESOURCE_EXHAUSTED = 13;
+  FAILURE_COMPLETION_LOST = 14;
+}
+enum ExecutionKnowledge {
+  EXECUTION_KNOWLEDGE_UNSPECIFIED = 0;
+  EXECUTION_KNOWLEDGE_NOT_ADMITTED = 1;
+  EXECUTION_KNOWLEDGE_FINISHED = 2; // Request ended; does not itself mean committed.
+  EXECUTION_KNOWLEDGE_UNKNOWN = 3;
+}
+message Failure {
+  FailureCode code = 1;
+  string message = 2; // Bounded diagnostic; callers use code, not message parsing.
+  ExecutionKnowledge knowledge = 3;
+}
